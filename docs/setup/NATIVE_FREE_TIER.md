@@ -233,17 +233,22 @@ Consequences worth knowing:
 
 ## Exposing a new free model to Claude Code and T3
 
-`opencode-cc` needs no per-model entry: it resolves every request from the
-catalogue. Two clients keep their own static lists, though, and reject a model
-they do not know (`CPA`: `unknown provider for model oc/<id>`; T3: the model is
-absent from the picker):
+The pickers are intentionally curated to three entries: DeepSeek V4.1 Flash,
+Muse Ember 1.1, and local LFM3 Omni. `opencode-cc` still serves any catalogue
+model; narrowing the pickers does not narrow the relay.
+
+Two clients keep their own static lists and reject a model they do not know
+(`CPA`: `unknown provider for model oc/<id>`; T3: the model is absent from the
+picker):
 
 - CLIProxyAPI's `api-keys.claude[].models` (the `opencode-cc` provider);
 - T3's `providerInstances.claudeAgent.config.customModels`.
 
 `scripts/sync-zen-models` reads the same catalogue and adds the missing free
 models to both, preserving the rest of each file and writing a timestamped
-backup on `--apply`:
+backup on `--apply`. It is opt-in: running it widens the pickers beyond the
+curated three, so run it only when you want that, and prune the lists again to
+go back.
 
 ```bash
 scripts/sync-zen-models                 # dry run: list what is missing
