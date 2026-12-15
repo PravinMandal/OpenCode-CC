@@ -3,6 +3,8 @@
 This documents the free-model lane in `opencode-cc` as of November 2026. It
 replaces the separate DS Flash helper service and the fixed `:18790` listener.
 
+Windows setup lives in [WINDOWS.md](WINDOWS.md).
+
 ## Why a Bun hop exists at all
 
 Zen's free tier gates requests on client identity, not only on the request body.
