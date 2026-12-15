@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Keep exactly the curated models in the Claude Code and T3 pickers.
+
+DeepSeek V4.1 Flash, Muse Ember 1.1 and local LFM3 Omni are the intended
+picker entries. opencode-cc still serves every catalogue model; this only
+narrows what the pickers show.
+
+T3 writes its in-memory model list back to settings on exit, so run this while
+T3 is closed, then open T3:
+
+    scripts/curate-models
+"""
+
+import json
+import os
+import shutil
+import sys
+import time
+
+KEEP = [
+    "oc/deepseek-v4.1-flash-free",
+    "oc/muse-ember-1.1-free",
+    "local/lfm3-omni-2b",
+]
+T3_SETTINGS = os.environ.get("OPENCODE_CC_T3_SETTINGS") or os.path.expanduser(
+    "~/.t3/userdata/settings.json"
+)
+CLAUDE_SETTINGS = os.environ.get("OPENCODE_CC_CLAUDE_SETTINGS") or os.path.expanduser(
+    "~/.claude/settings.json"
+)
+
+
+def backup(path):
+    copy = f"{path}.bak-curate-{time.strftime('%Y%m%d-%H%M%S')}"
+    shutil.copy2(path, copy)
+    return copy
+
+
+def curate_t3():
+    with open(T3_SETTINGS) as handle:
+        data = json.load(handle)
+    provider = data.get("providerInstances", {}).get("claudeAgent", {})
+    config = provider.get("config") or {}
+    by_slug = {entry.get("slug"): entry for entry in config.get("customModels", [])}
+    missing = [slug for slug in KEEP if slug not in by_slug]
+    if missing:
+        raise SystemExit(f"T3 settings lack {missing}; refusing to trim")
+    config["customModels"] = [by_slug[slug] for slug in KEEP]
+    preferences = data.setdefault("providerModelPreferences", {}).setdefault("claudeAgent", {})
+    preferences["modelOrder"] = list(KEEP)
+    preferences["hiddenModels"] = [
+        model for model in preferences.get("hiddenModels", [])
+        if model not in KEEP and not model.startswith("oc/")
+    ]
+    saved = backup(T3_SETTINGS)
+    with open(T3_SETTINGS, "w") as handle:
+        json.dump(data, handle, indent=2)
+        handle.write("\n")
+    print(f"T3: {len(KEEP)} models ({saved})")
+
+
+def curate_claude():
+    with open(CLAUDE_SETTINGS) as handle:
+        data = json.load(handle)
+    picker = data.get("modelPicker") or {}
+    options = {option.get("model"): option for option in picker.get("options", [])}
+    missing = [slug for slug in KEEP if slug not in options]
+    if missing:
+        raise SystemExit(f"Claude picker lacks {missing}; refusing to trim")
+    picker["options"] = [options[slug] for slug in KEEP]
+    data["modelPicker"] = picker
+    if data.get("model") not in KEEP:
+        data["model"] = KEEP[0]
+    saved = backup(CLAUDE_SETTINGS)
+    with open(CLAUDE_SETTINGS, "w") as handle:
+        json.dump(data, handle, indent=2)
+        handle.write("\n")
+    print(f"Claude: {len(KEEP)} models ({saved})")
+
+
+def main():
+    for action in (curate_t3, curate_claude):
+        try:
+            action()
+        except FileNotFoundError:
+            print(f"{action.__name__}: settings file missing, skipped")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
