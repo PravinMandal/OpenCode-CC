@@ -387,11 +387,21 @@ const CAPTURE_TIMEOUT_MS = Number(process.env.BRIDGE_CAPTURE_TIMEOUT_MS || 300_0
 // them entirely, so a newly used model could stay on the primary capture for
 // the life of the process. Queue them and run one follow-up batch.
 let pendingCaptureModels = new Set();
+function killTree(pid, signal = "SIGKILL") {
+  if (process.platform === "win32") {
+    // No process groups or signals on Windows; taskkill /T closes the tree.
+    const args = ["/PID", String(pid), "/T"];
+    if (signal === "SIGKILL") args.push("/F");
+    try { Bun.spawnSync(["taskkill", ...args], { stdout: "ignore", stderr: "ignore" }); } catch {}
+    return;
+  }
+  try { process.kill(-pid, signal); }
+  catch { try { process.kill(pid, signal); } catch {} }
+}
 function killCapture(signal) {
   const proc = activeCapture;
   if (!proc?.pid) return;
-  try { process.kill(-proc.pid, signal); }
-  catch { try { proc.kill(signal); } catch {} }
+  killTree(proc.pid, signal);
 }
 process.on("exit", () => { try { killCapture("SIGKILL"); } catch {} });
 async function refreshIdentity(reason, models) {
@@ -1923,10 +1933,7 @@ async function spawnReset(meta) {
     log({ event: "quota_reset_spawn_failed", ...meta, error: String(error) });
     return { ok: false, how: "spawn-failed", ms: Date.now() - started };
   }
-  const killReset = signal => {
-    try { process.kill(-proc.pid, signal); }
-    catch { try { proc.kill(signal); } catch {} }
-  };
+  const killReset = signal => killTree(proc.pid, signal);
   const timer = setTimeout(() => killReset("SIGKILL"), resetBudget);
   try {
     const [out, err, code] = await Promise.all([

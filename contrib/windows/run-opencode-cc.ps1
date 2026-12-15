@@ -1,0 +1,23 @@
+# Start the opencode-cc relay with its env file loaded.
+# Register this with Task Scheduler (see docs/setup/WINDOWS.md).
+$ErrorActionPreference = "Stop"
+
+$root = Join-Path $env:USERPROFILE ".config\opencode-cc"
+$envFile = Join-Path $root "env"
+
+if (Test-Path $envFile) {
+  Get-Content $envFile | ForEach-Object {
+    $line = $_.Trim()
+    if ($line -eq "" -or $line.StartsWith("#")) { return }
+    $split = $line.IndexOf("=")
+    if ($split -lt 1) { return }
+    Set-Item -Path ("Env:" + $line.Substring(0, $split).Trim()) -Value $line.Substring($split + 1)
+  }
+}
+
+$binary = Join-Path $root "opencode-cc.exe"
+if (-not (Test-Path $binary)) {
+  throw "opencode-cc.exe not found at $binary; build it and copy it there first"
+}
+
+& $binary -data $root

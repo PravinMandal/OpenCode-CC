@@ -66,11 +66,21 @@ const deadline = Date.now() + Math.max(1_000, TOTAL_BUDGET_MS - 10_000);
 // spawns opencode as a grandchild, so killing the wrapper alone left a hung
 // opencode running. Spawn it in its own process group and kill the group.
 let activeChild = null;
+function killTree(pid, signal = "SIGKILL") {
+  if (process.platform === "win32") {
+    // No process groups or signals on Windows; taskkill /T closes the tree.
+    const args = ["/PID", String(pid), "/T"];
+    if (signal === "SIGKILL") args.push("/F");
+    try { Bun.spawnSync(["taskkill", ...args], { stdout: "ignore", stderr: "ignore" }); } catch {}
+    return;
+  }
+  try { process.kill(-pid, signal); }
+  catch { try { process.kill(pid, signal); } catch {} }
+}
 function killActiveChild(signal = "SIGKILL") {
   const child = activeChild;
   if (!child?.pid) return;
-  try { process.kill(-child.pid, signal); }
-  catch { try { child.kill(signal); } catch {} }
+  killTree(child.pid, signal);
 }
 for (const sig of ["SIGTERM", "SIGINT"]) {
   process.on(sig, () => { killActiveChild("SIGKILL"); process.exit(1); });

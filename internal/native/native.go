@@ -25,7 +25,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -183,7 +182,7 @@ func (m *Manager) Stop() {
 	cmd := m.cmd
 	m.mu.RUnlock()
 	if cmd != nil && cmd.Process != nil {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+		_ = signalGroup(cmd.Process.Pid, false)
 	}
 	select {
 	case <-m.done:
@@ -195,7 +194,7 @@ func (m *Manager) Stop() {
 		cmd = m.cmd
 		m.mu.RUnlock()
 		if cmd != nil && cmd.Process != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			_ = signalGroup(cmd.Process.Pid, true)
 		}
 		select {
 		case <-m.done:
@@ -220,7 +219,7 @@ func (m *Manager) terminate(cmd *exec.Cmd) {
 	if cmd == nil || cmd.Process == nil {
 		return
 	}
-	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+	_ = signalGroup(cmd.Process.Pid, false)
 	waited := make(chan struct{})
 	go func() {
 		_ = cmd.Wait()
@@ -229,7 +228,7 @@ func (m *Manager) terminate(cmd *exec.Cmd) {
 	select {
 	case <-waited:
 	case <-time.After(2 * time.Second):
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		_ = signalGroup(cmd.Process.Pid, true)
 		<-waited
 	}
 }
@@ -403,14 +402,14 @@ func (m *Manager) stopSidecar(cmd *exec.Cmd, waitCh <-chan error) error {
 	if cmd == nil || cmd.Process == nil {
 		return errors.New("sidecar process is unavailable")
 	}
-	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+	_ = signalGroup(cmd.Process.Pid, false)
 	timer := time.NewTimer(sidecarHealthStopGracePeriod)
 	defer timer.Stop()
 	select {
 	case err := <-waitCh:
 		return err
 	case <-timer.C:
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		_ = signalGroup(cmd.Process.Pid, true)
 		return <-waitCh
 	}
 }
@@ -425,7 +424,7 @@ func (m *Manager) spawn() (*exec.Cmd, int, error) {
 		"BRIDGE_CAPTURE="+filepath.Join(m.dir, "capture.mjs"),
 		"BRIDGE_IDENTITY_DIR="+m.identityDir,
 	)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	configureChild(cmd)
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -471,7 +470,7 @@ func (m *Manager) spawn() (*exec.Cmd, int, error) {
 			_ = cmd.Wait()
 			return nil, 0, errors.New("sidecar did not announce its port within 30s")
 		case <-m.stop:
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+			_ = signalGroup(cmd.Process.Pid, false)
 			_ = cmd.Wait()
 			return nil, 0, context.Canceled
 		}
