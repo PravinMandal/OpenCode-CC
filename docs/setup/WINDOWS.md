@@ -22,7 +22,7 @@ free-limit reset path. OmniRouter only has to serve the local model.
 | Go 1.24+ | build both `.exe` files | `winget install GoLang.Go` |
 | Bun 1.3+ | the free-tier sidecar | `powershell -c "irm bun.sh/install.ps1 \| iex"` |
 | Node 22+ | reset engine, plugins, `opencode` | `winget install OpenJS.NodeJS.LTS` |
-| OpenCode CLI | identity capture (`opencode --version`) | `npm install -g opencode-ai` |
+| OpenCode CLI | identity capture (`opencode --version`); pin 2.5.1 for parity | `npm install -g opencode-ai@2.5.1` |
 | Claude Code | the client | `npm install -g @anthropic-ai/claude-code` |
 | T3 Code | the desktop app | normal installer |
 | OmniRouter | local model only | its own installer |
@@ -58,6 +58,16 @@ token Claude Code sends.
   "native_anthropic": true,
   "panel_token": "<random panel secret>",
   "require_api_key": true,
+  "default_model": "deepseek-v4.1-flash-free",
+  "model_mappings": [{"match": "*", "target": ""}],
+  "bridge_default_effort": "high",
+  "thinking_budget_mappings": [
+    {"match": "glm-5.3-flash-free", "field": "reasoning_effort"},
+    {"match": "deepseek-v4.1-flash-free", "field": "reasoning_effort", "low": 1024, "medium": 4096, "high": 8192, "max": 16384},
+    {"match": "glm-", "field": "thinking", "low": 1024, "medium": 4096, "high": 8192, "max": 16384},
+    {"match": "kimi-", "field": "thinking_budget", "low": 1024, "medium": 4096, "high": 8192, "max": 16384},
+    {"match": "moonshot-", "field": "thinking_budget", "low": 1024, "medium": 4096, "high": 8192, "max": 16384}
+  ],
   "zen_api_key": "env:OPENCODE_CC_KEY_1",
   "upstreams": [
     {"base_url": "https://opencode.ai/inference", "api_key": "env:OPENCODE_CC_KEY_1", "name": "native-opencode-1", "enabled": true},
@@ -89,7 +99,7 @@ Start it at logon with `contrib/windows/run-opencode-cc.ps1` (it loads `env`
 before running the exe):
 
 ```powershell
-schtasks /Create /TN opencode-cc /SC ONLOGON /RL LIMITED /F /TR "powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File %USERPROFILE%\Projects\OpenCode-CC\contrib\windows\run-opencode-cc.ps1"
+schtasks /Create /TN opencode-cc /SC ONLOGON /RL LIMITED /F /TR "powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File $env:USERPROFILE\Projects\OpenCode-CC\contrib\windows\run-opencode-cc.ps1"
 ```
 
 The relay does not invent a client key. Create one once it is running and keep
@@ -176,7 +186,7 @@ Locate the settings file (usually `%APPDATA%\t3\userdata\settings.json`).
       "enabled": true,
       "usageAccess": "allowed",
       "config": {
-        "binaryPath": "%USERPROFILE%\\.local\\bin\\claude-oc.exe",
+        "binaryPath": "C:\\Users\\<you>\\.local\\bin\\claude-oc.exe",
         "customModels": [
           {"slug": "oc/deepseek-v4.1-flash-free", "name": "DeepSeek V4.1 Flash 1214 Free", "description": "200k context, 32k output tokens", "capabilities": {"optionDescriptors": [
             {"id": "effort", "label": "Reasoning", "type": "select", "currentValue": "max", "options": [{"id": "low", "label": "Low"}, {"id": "high", "label": "High"}, {"id": "max", "label": "Max", "isDefault": true}]},
@@ -246,11 +256,15 @@ The phone side is a MacroDroid (or equivalent) rule that reacts to that message
 by toggling mobile data, which changes the hotspot's public address. Nothing on
 Windows talks to the phone directly.
 
-Point the relay and the OpenCode plugin at the Windows engine:
+Point the relay and the OpenCode plugin at the Windows engine. Both processes
+need the variable, so use the user environment (a new terminal and a relay
+restart pick it up); the relay env loader also expands `%VAR%` if you prefer the
+file:
 
-```
-BRIDGE_RESET_SCRIPT=%USERPROFILE%\.config\opencode\scripts\request-reset-windows.mjs
-OPENCODE_RESET_SCRIPT=%USERPROFILE%\.config\opencode\scripts\request-reset-windows.mjs
+```powershell
+setx BRIDGE_RESET_SCRIPT "$env:USERPROFILE\.config\opencode\scripts\request-reset-windows.mjs"
+setx OPENCODE_RESET_SCRIPT "$env:USERPROFILE\.config\opencode\scripts\request-reset-windows.mjs"
+setx BRIDGE_NODE "node"
 ```
 
 The relay sets `RESET_ALLOW_AUTOMATIC=1` itself. Manual runs:

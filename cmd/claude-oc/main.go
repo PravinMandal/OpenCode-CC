@@ -453,10 +453,10 @@ func claudeBinary() (string, error) {
 
 func commandFor(bin string, args []string) *exec.Cmd {
 	if runtime.GOOS == "windows" {
-		lower := strings.ToLower(bin)
-		if strings.HasSuffix(lower, ".cmd") || strings.HasSuffix(lower, ".bat") {
-			full := append([]string{"/c", bin}, args...)
-			return exec.Command("cmd.exe", full...)
+		// npm and the native installer both leave shims (claude.cmd, or an
+		// extensionless script) that CreateProcess cannot start directly.
+		if !strings.HasSuffix(strings.ToLower(bin), ".exe") {
+			return exec.Command("cmd.exe", append([]string{"/c", bin}, args...)...)
 		}
 	}
 	return exec.Command(bin, args...)

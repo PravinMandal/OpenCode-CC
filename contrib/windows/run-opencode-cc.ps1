@@ -11,7 +11,11 @@ if (Test-Path $envFile) {
     if ($line -eq "" -or $line.StartsWith("#")) { return }
     $split = $line.IndexOf("=")
     if ($split -lt 1) { return }
-    Set-Item -Path ("Env:" + $line.Substring(0, $split).Trim()) -Value $line.Substring($split + 1)
+    $name = $line.Substring(0, $split).Trim()
+    # Expand %USERPROFILE% and friends: BRIDGE_RESET_SCRIPT is documented with
+    # an environment-variable path.
+    $value = [Environment]::ExpandEnvironmentVariables($line.Substring($split + 1))
+    Set-Item -Path ("Env:" + $name) -Value $value
   }
 }
 

@@ -358,9 +358,22 @@ async function loadIdentity() {
   return null;
 }
 
+function opencodeCommand(args) {
+  if (process.platform === "win32") {
+    const found = Bun.which("opencode") || Bun.which("opencode.cmd");
+    if (found) {
+      return /\.(cmd|bat)$/i.test(found)
+        ? ["cmd.exe", "/c", found, ...args]
+        : [found, ...args];
+    }
+  }
+  return ["opencode", ...args];
+}
+
 function installedVersion() {
   try {
-    const out = Bun.spawnSync(["opencode", "--version"], { stdout: "pipe", stderr: "ignore" });
+    const [bin, ...args] = opencodeCommand(["--version"]);
+    const out = Bun.spawnSync([bin, ...args], { stdout: "pipe", stderr: "ignore" });
     return new TextDecoder().decode(out.stdout).trim().split("\n")[0];
   } catch {
     return "unknown";

@@ -6,7 +6,6 @@
 // comma-separated list to capture others explicitly.
 //
 // Run it again after upgrading opencode; the bridge picks the new capture up.
-import { $ } from "bun";
 import { chmod, mkdir, writeFile, readdir, rename } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -88,8 +87,28 @@ for (const sig of ["SIGTERM", "SIGINT"]) {
 
 let version = "unknown";
 try {
-  version = (await $.env({ ...process.env, OPENCODE_CONFIG_CONTENT: "" })`opencode --version`.text()).trim().split("\n")[0];
+  const [bin, ...versionArgs] = opencodeCommand(["--version"]);
+  const probe = Bun.spawnSync([bin, ...versionArgs], {
+    env: { ...process.env, OPENCODE_CONFIG_CONTENT: "" },
+    stdout: "pipe",
+    stderr: "ignore",
+  });
+  version = probe.stdout.toString().trim().split("\n")[0] || "unknown";
 } catch {}
+
+// Bun.which resolves the npm .cmd shim on Windows; CreateProcess cannot run a
+// .cmd directly, so route it through cmd.exe like the relay does elsewhere.
+function opencodeCommand(args) {
+  if (process.platform === "win32") {
+    const found = Bun.which("opencode") || Bun.which("opencode.cmd");
+    if (found) {
+      return /\.(cmd|bat)$/i.test(found)
+        ? ["cmd.exe", "/c", found, ...args]
+        : [found, ...args];
+    }
+  }
+  return ["opencode", ...args];
+}
 
 async function capture(model, timeoutMs) {
   if (!validModel(model)) return { model, ok: false, reason: "invalid model name" };
@@ -176,8 +195,8 @@ async function capture(model, timeoutMs) {
   let timedOut = false;
   try {
     activeChild = Bun.spawn(
-      ["opencode", "--standalone", "run", "--model", `opencode/${model}`,
-        "--format", "json", "capture identity"],
+      opencodeCommand(["--standalone", "run", "--model", `opencode/${model}`,
+        "--format", "json", "capture identity"]),
       {
         env: { ...process.env, OPENCODE_CONFIG_CONTENT: config },
         stdin: "ignore",
