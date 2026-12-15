@@ -22,7 +22,7 @@ free-limit reset path. OmniRouter only has to serve the local model.
 | Go 1.24+ | build both `.exe` files | `winget install GoLang.Go` |
 | Bun 1.3+ | the free-tier sidecar | `powershell -c "irm bun.sh/install.ps1 \| iex"` |
 | Node 22+ | reset engine, plugins, `opencode` | `winget install OpenJS.NodeJS.LTS` |
-| OpenCode CLI | identity capture (`opencode --version`); pin 2.5.1 for parity | `npm install -g opencode-ai@2.5.1` |
+| OpenCode CLI | identity capture; not needed when captures are copied | reference build is v2.5.1, not the npm `opencode-ai` v1 line |
 | Claude Code | the client | `npm install -g @anthropic-ai/claude-code` |
 | T3 Code | the desktop app | normal installer |
 | OmniRouter | local model only | its own installer |
@@ -44,6 +44,31 @@ go build -o bin\claude-oc.exe .\cmd\claude-oc
 On first start the relay writes its Bun scripts into `<data>\native` and creates
 `cpa-relay-key.json` next to `config.json`. That file's `plain_key` is the bearer
 token Claude Code sends.
+
+## Free-tier identity
+
+Zen's free tier compares the request with the stock OpenCode client's identity
+(system prompt, tool schemas, headers, session id). The relay does not synthesise
+that identity; it loads captures from
+`%USERPROFILE%\.local\share\opencode-native\`:
+
+- `identity.json` — default identity, used when a model has no file
+- `identity-<model>.json` — per-model identity, e.g. `identity-muse-ember-1.1-free.json`
+- `sessions.json` — the accepted session-id lease
+
+Two ways to populate it:
+
+1. **Copy the captures** from a machine that already works. This is the only
+   route that does not depend on the installed CLI version, and it is the
+   recommended one for Windows. Copy the files before the first request.
+2. Install OpenCode **v2.5.1** and let the relay capture at runtime. Capture runs
+   `opencode --standalone run` against a local mock. A different major version
+   (the npm `opencode-ai` package is the v1 line) produces a different identity,
+   and the free tier rejects it: do not mix versions.
+
+With captures in place and no CLI installed, the version probe returns
+`unknown`, the relay keeps the captures instead of recapturing, and the sidecar
+runs on them.
 
 ## Relay data directory
 
