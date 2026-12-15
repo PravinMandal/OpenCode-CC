@@ -149,7 +149,6 @@ Install this user unit as `~/.config/systemd/user/opencode-cc.service`:
 ```ini
 [Unit]
 Description=Local OpenCode Zen relay
-After=network-online.target
 
 [Service]
 ExecStart=%h/.local/bin/opencode-cc -data %h/data
@@ -157,6 +156,7 @@ EnvironmentFile=%h/.config/opencode-cc/env
 UMask=0077
 Restart=on-failure
 RestartSec=3
+TimeoutStopSec=30s
 
 [Install]
 WantedBy=default.target

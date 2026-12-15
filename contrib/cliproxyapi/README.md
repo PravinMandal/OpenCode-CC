@@ -41,7 +41,7 @@ Example `~/.config/systemd/user/cliproxyapi.service`:
 ```ini
 [Unit]
 Description=Local CPA with relay hold policy
-After=network-online.target opencode-cc.service
+After=opencode-cc.service
 Wants=opencode-cc.service
 
 [Service]

@@ -8,6 +8,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/PravinMandal/OpenCode-CC/internal/proxy"
 )
 
 type fakeNativeEndpoint struct {
@@ -333,4 +335,42 @@ func zeroFreeLaneCycleDelays(t *testing.T) {
 	t.Cleanup(func() {
 		freeLaneCycleDelay, freeLaneMaxDelay = oldDelay, oldMax
 	})
+}
+
+// TestZenFreeLaneRecognisesBothProtocols pins the URL matcher: Zen serves free
+// models on two wire APIs, and the catalogue decides which one a model needs.
+func TestZenFreeLaneRecognisesBothProtocols(t *testing.T) {
+	cases := map[string]string{
+		"https://opencode.ai/inference/v1/chat/completions":        "chat-completions",
+		"https://opencode.ai/inference/openai/v1/chat/completions": "chat-completions",
+		"https://opencode.ai/zen/v1/chat/completions":              "chat-completions",
+		"https://opencode.ai/inference/v1/responses":               "responses",
+		"https://opencode.ai/inference/openai/v1/responses":        "responses",
+	}
+	for url, want := range cases {
+		req := httptest.NewRequest(http.MethodPost, url, strings.NewReader(`{}`))
+		got, ok := zenFreeLane(req)
+		if !ok || got != want {
+			t.Errorf("zenFreeLane(%s) = %q,%v want %q", url, got, ok, want)
+		}
+	}
+	for _, url := range []string{
+		"https://opencode.ai/inference/v1/messages",
+		"https://example.com/v1/responses",
+		"https://opencode.ai/inference/v1/models",
+	} {
+		if lane, ok := zenFreeLane(httptest.NewRequest(http.MethodPost, url, nil)); ok {
+			t.Errorf("zenFreeLane(%s) intercepted as %q, want no interception", url, lane)
+		}
+	}
+}
+
+// TestSidecarPathFollowsProtocol keeps the sidecar route in step with the lane.
+func TestSidecarPathFollowsProtocol(t *testing.T) {
+	if got := sidecarPath(proxy.ProtocolResponses); got != "/v1/responses" {
+		t.Fatalf("responses lane path = %q", got)
+	}
+	if got := sidecarPath(proxy.ProtocolChat); got != "/v1/chat/completions" {
+		t.Fatalf("chat lane path = %q", got)
+	}
 }

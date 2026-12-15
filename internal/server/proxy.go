@@ -46,7 +46,7 @@ func (s *Server) Proxy() http.HandlerFunc {
 		// Responses-native models (muse-spark*) are served ONLY on upstream
 		// /v1/responses: bridge this Messages request through the translation
 		// in anthropic_responses.go instead of relaying an opaque upstream 500.
-		if proxy.IsResponsesNativeModel(targetModel) {
+		if proxy.ProtocolForModel(targetModel) == proxy.ProtocolResponses {
 			// Never empty: the upstream gates free-tier on x-opencode-session.
 			stickyHint := bridgeSessionKey(proxy.AnthropicPromptCacheHint(&areq))
 			bridgeUpstream, bridgeKey, ok := s.cfg.NextUpstreamForKey(stickyHint)
@@ -92,7 +92,7 @@ func (s *Server) Proxy() http.HandlerFunc {
 			return
 		}
 
-		if nativeAnthropic && proxy.IsNativeAnthropicModel(targetModel) &&
+		if nativeAnthropic && proxy.ProtocolForModel(targetModel) == proxy.ProtocolMessages &&
 			!(hasWebSearch && webSearchMode == cfgpkg.WebSearchModeTranslate) {
 			s.proxyNativeAnthropic(w, r, body, &areq, upstream, zenKey, targetModel, timeoutSeconds, stickyKey, start)
 			return

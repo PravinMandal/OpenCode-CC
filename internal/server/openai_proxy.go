@@ -42,7 +42,7 @@ func (s *Server) OpenAIProxy() http.HandlerFunc {
 
 		// Responses-native models are served ONLY on upstream /v1/responses;
 		// the chat path would relay an opaque upstream 500, so fail fast.
-		if proxy.IsResponsesNativeModel(targetModel) {
+		if proxy.ProtocolForModel(targetModel) == proxy.ProtocolResponses {
 			writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error",
 				targetModel+" is Responses-API-only; use POST /v1/responses")
 			return

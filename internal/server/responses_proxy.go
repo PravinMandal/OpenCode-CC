@@ -45,7 +45,7 @@ func (s *Server) ResponsesProxy() http.HandlerFunc {
 		// Responses-native models (muse-spark*) are served ONLY on the
 		// upstream Responses API: forward the sanitized body instead of
 		// translating (translation 500s upstream).
-		if proxy.IsResponsesNativeModel(targetModel) {
+		if proxy.ProtocolForModel(targetModel) == proxy.ProtocolResponses {
 			upstream, zenKey, ok := s.cfg.NextUpstreamForKey(strings.TrimSpace(in.PromptCacheKey))
 			if !ok {
 				const msg = "no upstream API key configured. Set one in the web panel (Settings → upstreams)."
@@ -58,7 +58,7 @@ func (s *Server) ResponsesProxy() http.HandlerFunc {
 			return
 		}
 
-		if cfg.NativeAnthropic && proxy.IsNativeAnthropicModel(targetModel) {
+		if cfg.NativeAnthropic && proxy.ProtocolForModel(targetModel) == proxy.ProtocolMessages {
 			stickyKey := strings.TrimSpace(in.PromptCacheKey)
 			if stickyKey == "" {
 				if chatReq, convErr := proxy.ConvertResponsesRequest(in, func(string) string { return targetModel }); convErr == nil {

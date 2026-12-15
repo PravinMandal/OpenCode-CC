@@ -21,6 +21,10 @@ func TestEffortLevelsCacheResolution(t *testing.T) {
 		[]string{"minimal", "low", "medium", "high", "xhigh"}) {
 		t.Errorf("muse prefix: %v", got)
 	}
+	if got := c.LevelsForModel("muse-ember-1.1-free"); !reflect.DeepEqual(got,
+		[]string{"minimal", "low", "medium", "high", "xhigh", "max"}) {
+		t.Errorf("muse-ember family: %v", got)
+	}
 	if got := c.LevelsForModel("some-unknown-model"); !reflect.DeepEqual(got,
 		[]string{"minimal", "low", "medium", "high", "xhigh"}) {
 		t.Errorf("unknown default: %v", got)

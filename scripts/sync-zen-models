@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""Expose every free Zen model to the local Claude/T3 stack.
+
+opencode-cc itself needs no per-model config: it routes each request from the
+Zen catalogue. CLIProxyAPI and T3 keep their own model lists, and both reject a
+model they do not know (CPA: "unknown provider for model oc/x"; T3: the model is
+not in the picker). This script reads the same public catalogue and adds the
+missing free models to those lists.
+
+Default is a dry run. --apply writes a timestamped backup beside each file.
+
+    scripts/sync-zen-models                 # show what would be added
+    scripts/sync-zen-models --apply         # update CPA only
+    scripts/sync-zen-models --apply --t3    # also update T3 (close T3 first)
+
+CPA must be restarted to load new entries; this script never restarts services.
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import sys
+import time
+import urllib.request
+
+CATALOG_URL = os.environ.get(
+    "OPENCODE_CC_CATALOG_URL", "https://opencode.ai/inference/v1/models"
+)
+CPA_CONFIG = os.environ.get("OPENCODE_CC_CPA_CONFIG") or os.path.expanduser("~/.config/cliproxyapi/config.yaml")
+T3_SETTINGS = os.environ.get("OPENCODE_CC_T3_SETTINGS") or os.path.expanduser("~/.t3/userdata/settings.json")
+PROVIDER = "opencode-cc"
+
+
+def fetch_catalog(url=CATALOG_URL):
+    if url.startswith("file://"):
+        with open(url[7:]) as handle:
+            return json.load(handle).get("data", [])
+    req = urllib.request.Request(
+        url,
+        headers={
+            "accept": "application/json",
+            "x-opencode-client": "cli",
+            "user-agent": "opencode-cc-sync-models",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.load(resp).get("data", [])
+
+
+def free_models(catalog):
+    return [m for m in catalog if str(m.get("id", "")).endswith("-free")]
+
+
+SUPPORTED_APIS = ("chat-completions", "responses")
+
+
+def supported(model):
+    """The relay speaks Chat Completions and Responses; skip other families."""
+    api = model.get("api") or {}
+    if isinstance(api, dict) and api:
+        return any(name in SUPPORTED_APIS for name in api)
+    return True
+
+
+def effort_levels(model):
+    reasoning = (model.get("capabilities") or {}).get("reasoning") or {}
+    if not reasoning.get("supported"):
+        return []
+    return [str(level) for level in reasoning.get("effort") or []]
+
+
+def limits(model):
+    limit = model.get("limit") or {}
+    return int(limit.get("context") or 0), int(limit.get("output") or 0)
+
+
+def cpa_block(model):
+    ctx, out = limits(model)
+    ident = model["id"]
+    lines = [
+        f"    - name: {ident}",
+        f"      alias: oc/{ident}",
+        f"      display-name: {model.get('name') or ident}",
+        f"      max-context-length: {ctx}",
+        f"      max-output-tokens: {out}",
+    ]
+    levels = effort_levels(model)
+    if levels:
+        lines.append("      thinking:")
+        lines.append("        levels:")
+        lines.extend(f"        - {level}" for level in levels)
+    return "\n".join(lines) + "\n"
+
+
+def provider_bounds(text):
+    """Return (models_start, insert_at) for the opencode-cc provider block."""
+    lines = text.splitlines(keepends=True)
+    start = None
+    for i, line in enumerate(lines):
+        if re.match(rf"^\s*-\s*name:\s*{re.escape(PROVIDER)}\s*$", line):
+            start = i
+            break
+    if start is None:
+        raise SystemExit(f"{CPA_CONFIG}: provider {PROVIDER!r} not found")
+    models = None
+    indent = len(lines[start]) - len(lines[start].lstrip())
+    for i in range(start + 1, len(lines)):
+        line = lines[i]
+        current = len(line) - len(line.lstrip())
+        if line.strip() and current <= indent:
+            raise SystemExit(f"{CPA_CONFIG}: provider {PROVIDER!r} has no models list")
+        if re.match(r"^\s*models:\s*$", line):
+            models = i
+            break
+    if models is None:
+        raise SystemExit(f"{CPA_CONFIG}: provider {PROVIDER!r} has no models list")
+    models_indent = len(lines[models]) - len(lines[models].lstrip())
+    insert_at = len(lines)
+    for i in range(models + 1, len(lines)):
+        line = lines[i]
+        stripped = line.lstrip()
+        if not stripped:
+            continue
+        if stripped.startswith("- "):
+            continue
+        current = len(line) - len(stripped)
+        if current <= models_indent:
+            insert_at = i
+            break
+    return models + 1, insert_at
+
+
+def sync_cpa(models, apply):
+    with open(CPA_CONFIG) as handle:
+        text = handle.read()
+    present = set(re.findall(r"^\s*alias:\s*oc/(\S+)\s*$", text, re.M))
+    missing = [m for m in models if m["id"] not in present]
+    if not missing:
+        print("CPA: all free models already listed")
+        return 0
+    _, insert_at = provider_bounds(text)
+    lines = text.splitlines(keepends=True)
+    block = "".join(cpa_block(m) for m in missing)
+    for model in missing:
+        print(f"CPA: + oc/{model['id']}")
+    if not apply:
+        return len(missing)
+    backup = f"{CPA_CONFIG}.bak-sync-{time.strftime('%Y%m%d-%H%M%S')}"
+    shutil.copy2(CPA_CONFIG, backup)
+    lines.insert(insert_at, block)
+    with open(CPA_CONFIG, "w") as handle:
+        handle.write("".join(lines))
+    print(f"CPA: wrote {backup}")
+    return len(missing)
+
+
+def t3_entry(model):
+    ctx, out = limits(model)
+    levels = effort_levels(model)
+    descriptors = []
+    if levels:
+        descriptors.append(
+            {
+                "id": "effort",
+                "label": "Reasoning",
+                "type": "select",
+                "options": [{"id": level, "label": level.capitalize()} for level in levels],
+                "currentValue": levels[-1],
+            }
+        )
+    descriptors.append(
+        {
+            "id": "contextWindow",
+            "label": "Context Window",
+            "type": "select",
+            "options": [{"id": str(ctx), "label": f"{ctx // 1000}k", "isDefault": True}],
+            "currentValue": str(ctx),
+        }
+    )
+    return {
+        "slug": f"oc/{model['id']}",
+        "name": model.get("name") or model["id"],
+        "description": f"{ctx // 1000}k context, {out // 1000}k output tokens",
+        "capabilities": {"optionDescriptors": descriptors},
+    }
+
+
+def sync_t3(models, apply):
+    with open(T3_SETTINGS) as handle:
+        data = json.load(handle)
+    provider = (data.get("providerInstances") or {}).get("claudeAgent") or {}
+    config = provider.setdefault("config", {})
+    custom = config.setdefault("customModels", [])
+    present = {entry.get("slug") for entry in custom}
+    missing = [m for m in models if f"oc/{m['id']}" not in present]
+    if not missing:
+        print("T3: all free models already listed")
+        return 0
+    for model in missing:
+        print(f"T3: + oc/{model['id']}")
+    if not apply:
+        return len(missing)
+    backup = f"{T3_SETTINGS}.bak-sync-{time.strftime('%Y%m%d-%H%M%S')}"
+    shutil.copy2(T3_SETTINGS, backup)
+    custom.extend(t3_entry(m) for m in missing)
+    config["customModels"] = custom
+    with open(T3_SETTINGS, "w") as handle:
+        json.dump(data, handle, indent=2)
+        handle.write("\n")
+    print(f"T3: wrote {backup}")
+    return len(missing)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--apply", action="store_true", help="write changes (default: dry run)")
+    parser.add_argument("--t3", action="store_true", help="also update T3's Claude model list")
+    parser.add_argument("--catalog", default=CATALOG_URL, help="catalogue URL or file:// path")
+    args = parser.parse_args()
+    models = free_models(fetch_catalog(args.catalog))
+    if not models:
+        raise SystemExit("catalogue returned no free models")
+    skipped = [m for m in models if not supported(m)]
+    models = [m for m in models if supported(m)]
+    for model in skipped:
+        families = ",".join((model.get("api") or {}).keys()) or str(model.get("recommended_api"))
+        print(f"skip: {model['id']} (API family {families} is not spoken by the relay)")
+    added = sync_cpa(models, args.apply)
+    if args.t3:
+        added += sync_t3(models, args.apply)
+    if added and not args.apply:
+        print("\nDry run. Re-run with --apply to write.")
+    if added and args.apply:
+        print("\nRestart CPA to load new entries: systemctl --user restart cliproxyapi")
+        print("Restart T3 after updating its model list.")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

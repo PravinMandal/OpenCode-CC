@@ -21,5 +21,5 @@ func IsResponsesNativeModel(model string) bool {
 	if slash := strings.IndexByte(model, '/'); slash >= 0 {
 		model = model[slash+1:]
 	}
-	return strings.HasPrefix(model, "muse-spark")
+	return strings.HasPrefix(model, "muse-spark") || strings.HasPrefix(model, "muse-ember")
 }

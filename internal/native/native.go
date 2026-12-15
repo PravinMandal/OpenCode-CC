@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -48,16 +49,22 @@ type Options struct {
 	// per-user install, then PATH.
 	BunPath string
 	// ReadyTimeout bounds how long Start waits for the first port announcement.
-	ReadyTimeout time.Duration
+	ReadyTimeout       time.Duration
+	HealthInterval     time.Duration
+	HealthTimeout      time.Duration
+	HealthFailureLimit int
 }
 
 // Manager supervises the Bun child process.
 type Manager struct {
-	dir         string
-	identityDir string
-	bun         string
-	token       string
-	readyWait   time.Duration
+	dir                string
+	identityDir        string
+	bun                string
+	token              string
+	readyWait          time.Duration
+	healthInterval     time.Duration
+	healthTimeout      time.Duration
+	healthFailureLimit int
 
 	mu      sync.RWMutex
 	cmd     *exec.Cmd
@@ -73,6 +80,13 @@ type Manager struct {
 	ready     chan struct{}
 	readyOnce sync.Once
 }
+
+const (
+	sidecarHealthInterval        = 10 * time.Second
+	sidecarHealthTimeout         = 2 * time.Second
+	sidecarHealthFailureLimit    = 3
+	sidecarHealthStopGracePeriod = 2 * time.Second
+)
 
 // New creates a manager. It does not spawn anything; call Start.
 func New(opts Options) *Manager {
@@ -92,16 +106,31 @@ func New(opts Options) *Manager {
 	if readyWait <= 0 {
 		readyWait = 10 * time.Second
 	}
+	healthInterval := opts.HealthInterval
+	if healthInterval <= 0 {
+		healthInterval = sidecarHealthInterval
+	}
+	healthTimeout := opts.HealthTimeout
+	if healthTimeout <= 0 {
+		healthTimeout = sidecarHealthTimeout
+	}
+	healthFailureLimit := opts.HealthFailureLimit
+	if healthFailureLimit <= 0 {
+		healthFailureLimit = sidecarHealthFailureLimit
+	}
 	m := &Manager{
-		dir:         dir,
-		identityDir: identityDir,
-		bun:         bun,
-		token:       randomToken(),
-		readyWait:   readyWait,
-		stop:        make(chan struct{}),
-		started:     make(chan struct{}),
-		done:        make(chan struct{}),
-		ready:       make(chan struct{}),
+		dir:                dir,
+		identityDir:        identityDir,
+		bun:                bun,
+		token:              randomToken(),
+		readyWait:          readyWait,
+		healthInterval:     healthInterval,
+		healthTimeout:      healthTimeout,
+		healthFailureLimit: healthFailureLimit,
+		stop:               make(chan struct{}),
+		started:            make(chan struct{}),
+		done:               make(chan struct{}),
+		ready:              make(chan struct{}),
 	}
 	if dir == "" {
 		m.err = ErrDisabled
@@ -289,7 +318,9 @@ func (m *Manager) run() {
 			return
 		}
 
-		err = cmd.Wait()
+		waitCh := make(chan error, 1)
+		go func() { waitCh <- cmd.Wait() }()
+		err = m.waitForSidecar(cmd, port, waitCh)
 		m.clearRunning(cmd)
 		select {
 		case <-m.stop:
@@ -300,6 +331,87 @@ func (m *Manager) run() {
 		if !m.sleep(time.Second) {
 			return
 		}
+	}
+}
+
+func (m *Manager) waitForSidecar(cmd *exec.Cmd, port int, waitCh <-chan error) error {
+	ticker := time.NewTicker(m.healthInterval)
+	defer ticker.Stop()
+	failedProbes := 0
+
+	for {
+		select {
+		case err := <-waitCh:
+			return err
+		case <-m.stop:
+			return m.stopSidecar(cmd, waitCh)
+		case <-ticker.C:
+			if sidecarResponsive(port, m.token, m.healthTimeout) {
+				failedProbes = 0
+				continue
+			}
+			failedProbes++
+			log.Printf("opencode-cc: native health probe failed (%d/%d)", failedProbes, m.healthFailureLimit)
+			if failedProbes < m.healthFailureLimit {
+				continue
+			}
+			log.Printf("opencode-cc: native sidecar is unresponsive; restarting it")
+			return m.stopSidecar(cmd, waitCh)
+		}
+	}
+}
+
+// sidecarResponsive is a liveness check. Identity readiness is reported
+// separately because a first capture can legitimately take several minutes.
+func sidecarResponsive(port int, token string, timeout time.Duration) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		fmt.Sprintf("http://127.0.0.1:%d/health", port), nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("x-bridge-token", token)
+	transport := &http.Transport{Proxy: nil}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Timeout: timeout, Transport: transport}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		return false
+	}
+	var health struct {
+		Alive *bool `json:"alive"`
+		OK    bool  `json:"ok"`
+	}
+	err = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&health)
+	_ = resp.Body.Close()
+	if err != nil {
+		return false
+	}
+	if health.Alive != nil {
+		return *health.Alive
+	}
+	return health.OK
+}
+
+func (m *Manager) stopSidecar(cmd *exec.Cmd, waitCh <-chan error) error {
+	if cmd == nil || cmd.Process == nil {
+		return errors.New("sidecar process is unavailable")
+	}
+	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+	timer := time.NewTimer(sidecarHealthStopGracePeriod)
+	defer timer.Stop()
+	select {
+	case err := <-waitCh:
+		return err
+	case <-timer.C:
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		return <-waitCh
 	}
 }
 

@@ -25,20 +25,24 @@ on shutdown. There is no fixed port and no second service to manage.
 ```text
 OpenCode CLI / T3 OpenCode ──────────────► https://opencode.ai  (direct, no CPA)
 
-Claude Code / T3 Claude ─┐
-Codex ───────────────────┤
-Antigravity ─────────────┼──► CLIProxyAPI :8317 ──► opencode-cc :8787 ──┬──► Zen (paid)
-Local LFM3 ──────────────┘                                             └──► Bun sidecar (free)
-                                                                            ephemeral 127.0.0.1 port
+Claude Code / T3 (`oc/*`) ───────────────► CLIProxyAPI :8317 ──► opencode-cc :8787 ──┬──► Zen (paid)
+                                                                           └──► Bun sidecar (free)
+                                                                                ephemeral loopback port
+Codex CLI (`cx/*`) ──────────────────────► CLIProxyAPI :8317 ──► Codex OAuth
+Codex CLI (`ag/*`) ──────────────────────► CLIProxyAPI :8317 ──► Antigravity OAuth
+Local LFM3 ──────────────────────────────► CLIProxyAPI :8317 ──► local LFM3 :8320
 ```
 
 - OpenCode never references CPA. Its provider config must stay direct.
-- CPA is the single front door for Claude, Codex, Antigravity and local LFM3.
-- CPA has one `opencode-cc` Claude provider. Both free models are aliases on
-  that provider; do not add a second provider for the same upstream, or CPA
-  round-robins between them unpredictably.
-- `opencode-cc` decides per request: a Zen chat completion whose model is a
-  free model goes to the sidecar, everything else uses the hardened Go
+- Codex CLI uses CPA as its provider, but its selected model determines the
+  backend: `cx/*` uses Codex OAuth, while `ag/*` uses Antigravity OAuth.
+- CPA's `claude` group routes `oc/*` models to one `opencode-cc` provider; do
+  not add a second provider for that same upstream, or CPA may round-robin
+  between them unpredictably.
+- Local LFM3 has its own CPA route and does not pass through `opencode-cc`.
+- `opencode-cc` decides per request from the Zen model catalogue: a free model
+  goes to the sidecar on whichever protocol the catalogue recommends for it
+  (chat completions or Responses), everything else uses the hardened Go
   transport.
 
 ## Session affinity, account identity, and recovery
@@ -181,6 +185,77 @@ date at request time (the capture embeds its own date, so an identity captured
 yesterday would otherwise be rejected). Non-canonical client system messages
 are kept after the captured prompt; the stock block stays first.
 
+## Protocol selection (catalogue-driven)
+
+Zen serves its catalogue on two wire APIs, `/v1/chat/completions` and
+`/v1/responses`, and a given model may support only one of them. Which one is
+not a property of the model's name: it is published per model as
+`recommended_api` (with the concrete endpoints under `api.<protocol>.base_url`).
+
+`opencode-cc` reads `https://opencode.ai/inference/v1/models` at startup and
+every 30 minutes, caches `recommended_api`, limits and reasoning efforts, and
+routes every request from that record:
+
+- `proxy.ProtocolForModel` is the single routing decision used by
+  `/v1/messages`, `/v1/responses` and `/v1/chat/completions`;
+- the Anthropic bridge and the Responses passthrough both post to the protocol
+  the catalogue names, never to a hardcoded path;
+- the reasoning-effort scale for a model without a hand-probed family row comes
+  from `capabilities.reasoning.effort` (with `none`/`max` filtered, because some
+  models advertise names they then reject);
+- the sidecar receives the matching lane. `/v1/chat/completions` keeps the
+  existing canonicalisation; `/v1/responses` rebuilds the same stock identity in
+  the Responses dialect — the captured prompt as the first `developer` input
+  item, the canonical toolset as flat function tools, then the caller's own
+  system items and history.
+
+Consequences worth knowing:
+
+- A newly released Zen model works without a code change, including a model
+  that only exists on `/v1/responses`. Nothing keys off a model name.
+- The legacy prefix tables (`IsResponsesNativeModel`, `IsNativeAnthropicModel`)
+  remain only as the cold-catalogue fallback. If the catalogue fetch fails,
+  routing still works for the families those tables know.
+- A model that the catalogue does not know is treated as chat, which is the
+  conservative translation path.
+- A catalogue family the relay cannot speak yet (`systemone`, used by
+  `jev-1.13-free`) is skipped by the client sync tool with an explicit message
+  rather than listed as a model that would fail per request.
+- Captures record the protocol and endpoint they were taken from
+  (`protocol`, `endpoint`). A capture taken on chat still supplies the canonical
+  prompt for the Responses lane; the sidecar converts its tool list to the flat
+  shape.
+- A pooled key that belongs to a different workspace than the capture gets a
+  `workspace access denied` 403. The sidecar learns that key as *foreign*,
+  drops the captured `x-opencode-org-id`/`x-opencode-workspace-id`/
+  `x-opencode-project` headers for it (the bearer key then selects the
+  workspace upstream), gives it its own session lease and retries.
+
+## Exposing a new free model to Claude Code and T3
+
+`opencode-cc` needs no per-model entry: it resolves every request from the
+catalogue. Two clients keep their own static lists, though, and reject a model
+they do not know (`CPA`: `unknown provider for model oc/<id>`; T3: the model is
+absent from the picker):
+
+- CLIProxyAPI's `api-keys.claude[].models` (the `opencode-cc` provider);
+- T3's `providerInstances.claudeAgent.config.customModels`.
+
+`scripts/sync-zen-models` reads the same catalogue and adds the missing free
+models to both, preserving the rest of each file and writing a timestamped
+backup on `--apply`:
+
+```bash
+scripts/sync-zen-models                 # dry run: list what is missing
+scripts/sync-zen-models --apply         # update CPA
+scripts/sync-zen-models --apply --t3    # also update T3 (close T3 first)
+```
+
+CPA reads its config at startup, so restart it after `--apply`
+(`systemctl --user restart cliproxyapi`), then restart T3. The launchers
+(`claude-t3`, `localmodelhelper`) do not need this: they read the catalogue
+directly, take the model's context window from it, and route any `oc/*` model.
+
 ## GLM compatibility
 
 Zen replaced the legacy `prompt_cache_retention` field with
@@ -200,6 +275,17 @@ field to `prompt_cache_options: { mode: "implicit" }` before forwarding.
 | Identity | `~/.local/share/opencode-native/identity.json` (shared with older installs) |
 | Logs | `journalctl --user -u opencode-cc -f` |
 | Retired | `opencode-native.service`, `opencode-cc-ds-flash.service`, `:18790`, `:18791` |
+
+Keep `TimeoutStopSec` at **30 seconds or more**. The Go server drains active
+HTTP requests for up to 15 seconds, then gives its Bun sidecar up to 8 seconds
+to exit. A shorter systemd timeout can SIGKILL both processes mid-request.
+The sidecar health response separates process liveness (`alive`) from identity
+readiness (`ok`); `alive: true, ok: false` is normal while a first identity
+capture is still running and must not trigger a watchdog restart.
+CLIProxyAPI has no public `/health` or `/api/hello` route; use an authenticated
+`GET /v1/models` to verify its model API. CPA also provides `/healthz` for a
+lightweight liveness check. T3's periodic `HEAD /api/hello` probe is not a CPA
+health check and returns 404; it does not indicate that model requests failed.
 
 Useful checks:
 
@@ -395,33 +481,34 @@ codex exec --profile cliproxyapi-deepseek-free --skip-git-repo-check "Reply with
 For T3 Claude, the configured binary is `~/.local/bin/claude-t3`
 (`install -m 0755 scripts/claude-t3 ~/.local/bin/claude-t3`). It rewrites
 `--tools default` to a lean set and adds `--strict-mcp-config` for free models;
-local models get a four-tool set, a short system prompt, low effort and a 16k
-context hint. Paid models pass through untouched, and it never routes traffic.
+local models get a four-tool set, a short system prompt, low effort and their
+context hint. Free models keep the catalogue's context window, and paid models
+pass through untouched.
 
 ## Model metadata
 
-Verified 2026-11-01 against `https://opencode.ai/inference/v1/models`, the live
-CPA catalog and each upstream profile. Client metadata should match this table,
-not old guesses:
+`https://opencode.ai/inference/v1/models` is the authority for context, output
+and effort levels; the relay and both launchers read it. Values observed on
+2026-12-15:
 
-| Model | Context | Max output | Input | Notes |
-|---|---|---|---|---|
-| `oc/deepseek-v4.1-flash-free` | 200,000 | 32,000 | text, image | effort low/high/max |
-| `oc/glm-5.3-flash-free` | 200,000 | 32,000 | text, image | Zen also advertises video |
-| `ag/gemini-3.8-flash-high` | 1,048,576 | 65,536 | text, image | effort high baked into the ID |
-| `cx/gpt-6-luna` | 500,000 curated (1,000,000 model max) | 128,000 | text, image | Codex profile uses the 500k middle |
-| `local/lfm3-omni-2b` | 16,384 | 4,096 | text, image, audio | llama-swap `--ctx-size 16384` |
+| Model | Context | Max output | Notes |
+|---|---|---|---|
+| `oc/deepseek-v4.1-flash-free` | 200,000 | 32,000 | canonical `deepseek-v4.1-flash-1214` |
+| `oc/muse-ember-1.1-free` | 1,048,576 | 270,000 | Responses API only; effort minimal…max |
+| `oc/nemotron-3.5-lightning-free` | 262,144 | 32,768 | chat; example of an uncaptured model |
+| `ag/gemini-3.8-flash-high` | 1,048,576 | 65,536 | effort baked into the ID |
+| `cx/gpt-6-luna` | 500,000 curated (1,000,000 max) | 128,000 | Codex profile uses the 500k middle |
+| `local/lfm3-omni-2b` | 32,768 | 4,096 | llama-swap, CPU |
 
-Both free models accept images even though the paid-model catalog used to
-advertise text only; the Codex catalog now lists `image` for them.
-
-Claude Code does not read this table. It derives its assumed window from the
-model ID or from `modelPicker[].behavesAs`. The curated rows currently behave
-as `claude-opus-4-8`, so Claude Code assumes a 1M window for every row while
-Zen rejects free-model requests above 200k. Removing `behavesAs` from the free
-rows makes Claude Code assume 200k, at the cost of an "unrecognized model"
-notice and different effort defaults. `CLAUDE_CODE_MAX_CONTEXT_TOKENS` does
-not override a model ID that Claude Code resolves to a known model.
+Claude Code derives its assumed window from the model ID and `behavesAs`, so a
+free row that behaves as a larger model makes Claude Code send contexts Zen
+rejects. `~/.claude/settings.json` therefore points DeepSeek at a 200k profile
+(`claude-opus-4-6`) and leaves Muse unaliased. The launchers also override the
+window from the catalogue: T3 exports a global
+`CLAUDE_CODE_MAX_CONTEXT_TOKENS=200000`, and `claude-t3` replaces it with the
+model's real value (Muse 1,048,576, Nemotron 262,144, DeepSeek 200,000).
+`CLAUDE_CODE_MAX_CONTEXT_TOKENS` is still ignored for a model ID Claude Code
+resolves to a known model, which is why the `behavesAs` mapping has to be right.
 
 ## Known limits
 

@@ -72,10 +72,9 @@ func (s *Server) proxyAnthropicViaResponses(
 		return
 	}
 	upstreamStream := areq.Stream
-	if proxy.IsFreeModel(targetModel) {
-		// Responses-native models are posted to /v1/responses, which the Bun
-		// sidecar does not carry. Keep the free-tier marker tools regardless
-		// of sidecar readiness.
+	if proxy.IsFreeModel(targetModel) && !s.nativeTransportReady() {
+		// Direct fallback only: when the Bun sidecar is ready it carries the
+		// Responses lane and injects the canonical identity itself.
 		upBody, err = proxy.PrepareFreeResponsesBody(upBody)
 		if err != nil {
 			writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error",
@@ -91,14 +90,21 @@ func (s *Server) proxyAnthropicViaResponses(
 		r = r.WithContext(withEffort(r.Context(), eff))
 	}
 
-	select {
-	case museSparkUpstreamSlots <- struct{}{}:
-		defer func() { <-museSparkUpstreamSlots }()
-	case <-r.Context().Done():
-		writeAnthropicError(w, http.StatusBadGateway, "api_error", "client went away while queued for upstream slot")
-		s.logFailed(r.Context(), r, incomingModel, targetModel, areq.Stream,
-			http.StatusBadGateway, "queue wait canceled", body, time.Since(start))
-		return
+	// The free-tier Responses lane used to be posted straight to Zen, where
+	// parallel subagents stepped on each other's quota and produced 429 storms;
+	// a two-slot gate serialized them. When the Bun sidecar carries the lane it
+	// owns pacing, inflight limits and 429 recovery, so this gate only queues
+	// work that the sidecar could have paced itself.
+	if !s.nativeTransportReady() {
+		select {
+		case museSparkUpstreamSlots <- struct{}{}:
+			defer func() { <-museSparkUpstreamSlots }()
+		case <-r.Context().Done():
+			writeAnthropicError(w, http.StatusBadGateway, "api_error", "client went away while queued for upstream slot")
+			s.logFailed(r.Context(), r, incomingModel, targetModel, areq.Stream,
+				http.StatusBadGateway, "queue wait canceled", body, time.Since(start))
+			return
+		}
 	}
 
 	upURL := strings.TrimRight(upstream, "/") + "/v1/responses"

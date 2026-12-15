@@ -89,7 +89,20 @@ await Bun.write(path, JSON.stringify(identity));
 		"BRIDGE_RESET_STATE=" + filepath.Join(identityDir, "reset-state.json"),
 		"BRIDGE_RESET_LOCK=" + filepath.Join(identityDir, "reset.lock"),
 	}
-	env = append(env, extraEnv...)
+	for _, override := range extraEnv {
+		keyName, _, hasValue := strings.Cut(override, "=")
+		if hasValue {
+			filtered := env[:0]
+			for _, entry := range env {
+				entryName, _, _ := strings.Cut(entry, "=")
+				if entryName != keyName {
+					filtered = append(filtered, entry)
+				}
+			}
+			env = filtered
+		}
+		env = append(env, override)
+	}
 
 	cmd := exec.CommandContext(ctx, bun, "transport.mjs")
 	cmd.Dir = "."
@@ -211,6 +224,60 @@ func writeIdentity(t *testing.T, dir, endpoint string, names []string) {
 	raw, _ := json.Marshal(ident)
 	if err := os.WriteFile(filepath.Join(dir, "identity.json"), raw, 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSidecarHealthSeparatesLivenessFromPendingIdentity(t *testing.T) {
+	bun := testBun(t)
+	dir := t.TempDir()
+	captureStarted := filepath.Join(dir, "capture-started")
+	captureRelease := filepath.Join(dir, "capture-release")
+	capture := filepath.Join(dir, "slow-capture.mjs")
+	script := `import { existsSync } from "node:fs";
+await Bun.write(process.env.TEST_CAPTURE_STARTED, "started");
+while (!existsSync(process.env.TEST_CAPTURE_RELEASE)) await Bun.sleep(10);
+`
+	if err := os.WriteFile(capture, []byte(script), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := startSidecar(t, bun, dir,
+		"BRIDGE_CAPTURE="+capture,
+		"TEST_CAPTURE_STARTED="+captureStarted,
+		"TEST_CAPTURE_RELEASE="+captureRelease,
+	)
+	defer os.WriteFile(captureRelease, []byte("release"), 0o600)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(captureStarted); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := os.Stat(captureStarted); err != nil {
+		t.Fatal("identity capture did not start")
+	}
+
+	req, err := http.NewRequest(http.MethodGet,
+		fmt.Sprintf("http://127.0.0.1:%d/health", s.port), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("x-bridge-token", "test-token")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var health struct {
+		Alive bool `json:"alive"`
+		OK    bool `json:"ok"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&health); err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK || !health.Alive || health.OK {
+		t.Fatalf("health status=%d alive=%t ok=%t, want 200/true/false during capture", resp.StatusCode, health.Alive, health.OK)
 	}
 }
 
@@ -1297,5 +1364,190 @@ func TestNativeTransportRepairsRejectedPromptCacheField(t *testing.T) {
 	}
 	if secondHad.Load() {
 		t.Error("repaired retry still carried prompt_cache_options")
+	}
+}
+
+func TestNativeTransportCountsStreamsUntilTheyFinish(t *testing.T) {
+	bun := testBun(t)
+	dir := t.TempDir()
+	release := make(chan struct{})
+	started := make(chan struct{})
+	var once sync.Once
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"working\"}}]}\n\n")
+		w.(http.Flusher).Flush()
+		once.Do(func() { close(started) })
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	writeIdentity(t, dir, upstream.URL, []string{"shell", "read"})
+	s := startSidecar(t, bun, dir, "BRIDGE_MAX_INFLIGHT=1", "BRIDGE_MIN_START_GAP_MS=0")
+
+	newRequest := func() *http.Request {
+		payload, _ := json.Marshal(map[string]any{
+			"model": "primary-model", "stream": true,
+			"messages": []map[string]any{{"role": "user", "content": "hi"}},
+			"tools":    tools("Bash"),
+		})
+		req, err := http.NewRequest(http.MethodPost,
+			fmt.Sprintf("http://127.0.0.1:%d/v1/chat/completions", s.port), bytes.NewReader(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("content-type", "application/json")
+		req.Header.Set("x-bridge-token", "test-token")
+		return req
+	}
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	first, err := client.Do(newRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		first.Body.Close()
+		t.Fatal("upstream did not start the first stream")
+	}
+
+	second, err := client.Do(newRequest())
+	if err != nil {
+		first.Body.Close()
+		t.Fatal(err)
+	}
+	if second.StatusCode != http.StatusServiceUnavailable {
+		body, _ := io.ReadAll(second.Body)
+		second.Body.Close()
+		first.Body.Close()
+		t.Fatalf("second stream status=%d body=%s, want 503 while first stream is open", second.StatusCode, body)
+	}
+	second.Body.Close()
+	first.Body.Close()
+	close(release)
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		req, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/health", s.port), nil)
+		req.Header.Set("x-bridge-token", "test-token")
+		resp, err := http.DefaultClient.Do(req)
+		if err == nil {
+			var health struct {
+				Inflight int `json:"inflight"`
+			}
+			_ = json.NewDecoder(resp.Body).Decode(&health)
+			resp.Body.Close()
+			if health.Inflight == 0 {
+				return
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("sidecar did not release the slot after the stream was cancelled")
+}
+
+func TestNativeTransportReleasesInflightAfterStreamEOFAndReadError(t *testing.T) {
+	for _, testCase := range []struct {
+		name      string
+		readError bool
+	}{
+		{name: "eof"},
+		{name: "read_error", readError: true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			bun := testBun(t)
+			dir := t.TempDir()
+			var requests atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requestNumber := requests.Add(1)
+				if testCase.readError && requestNumber == 1 {
+					conn, buffered, err := w.(http.Hijacker).Hijack()
+					if err != nil {
+						t.Errorf("hijack upstream connection: %v", err)
+						return
+					}
+					chunk := "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"
+					_, _ = fmt.Fprintf(buffered, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n%x\r\n%s\r\n", len(chunk), chunk)
+					_ = buffered.Flush()
+					_ = conn.Close()
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\ndata: [DONE]\n\n")
+			}))
+			t.Cleanup(upstream.Close)
+			writeIdentity(t, dir, upstream.URL, []string{"shell", "read"})
+			s := startSidecar(t, bun, dir, "BRIDGE_MAX_INFLIGHT=1", "BRIDGE_MIN_START_GAP_MS=0")
+
+			newRequest := func() *http.Request {
+				payload, _ := json.Marshal(map[string]any{
+					"model": "primary-model", "stream": true,
+					"messages": []map[string]any{{"role": "user", "content": "hi"}},
+					"tools":    tools("Bash"),
+				})
+				req, err := http.NewRequest(http.MethodPost,
+					fmt.Sprintf("http://127.0.0.1:%d/v1/chat/completions", s.port), bytes.NewReader(payload))
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("content-type", "application/json")
+				req.Header.Set("x-bridge-token", "test-token")
+				return req
+			}
+
+			client := &http.Client{Timeout: 3 * time.Second}
+			first, err := client.Do(newRequest())
+			var bodyErr error
+			if err != nil && !testCase.readError {
+				t.Fatalf("first stream request failed: %v\nsidecar output: %s", err, s.out.String())
+			}
+			if err != nil {
+				bodyErr = err
+			} else {
+				_, bodyErr = io.ReadAll(first.Body)
+				_ = first.Body.Close()
+			}
+			if testCase.readError && bodyErr == nil {
+				t.Fatal("first stream ended cleanly; expected a read error")
+			}
+			if !testCase.readError && bodyErr != nil {
+				t.Fatalf("read completed stream: %v", bodyErr)
+			}
+
+			deadline := time.Now().Add(time.Second)
+			for time.Now().Before(deadline) {
+				req, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/health", s.port), nil)
+				req.Header.Set("x-bridge-token", "test-token")
+				resp, err := http.DefaultClient.Do(req)
+				if err == nil {
+					var health struct {
+						Inflight int `json:"inflight"`
+					}
+					_ = json.NewDecoder(resp.Body).Decode(&health)
+					_ = resp.Body.Close()
+					if health.Inflight == 0 {
+						break
+					}
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+
+			second, err := client.Do(newRequest())
+			if err != nil {
+				t.Fatalf("second stream after first stream completion: %v", err)
+			}
+			secondBody, bodyErr := io.ReadAll(second.Body)
+			_ = second.Body.Close()
+			if second.StatusCode != http.StatusOK || bodyErr != nil {
+				t.Fatalf("second stream status=%d read_error=%v body=%s", second.StatusCode, bodyErr, secondBody)
+			}
+			if got := requests.Load(); got != 2 {
+				t.Fatalf("upstream requests=%d, want 2", got)
+			}
+		})
 	}
 }

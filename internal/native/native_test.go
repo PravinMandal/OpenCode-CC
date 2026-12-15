@@ -2,9 +2,14 @@ package native
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -135,6 +140,178 @@ func TestManagerLifecycle(t *testing.T) {
 	}
 	if _, _, err := m.Endpoint(); err == nil {
 		t.Error("expected an error after Stop")
+	}
+}
+
+func TestManagerRestartsSidecarWhenHealthIsFalse(t *testing.T) {
+	dir := t.TempDir()
+	var unhealthy atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if unhealthy.Load() {
+			fmt.Fprint(w, `{"alive":false,"ok":false}`)
+			return
+		}
+		fmt.Fprint(w, `{"alive":true,"ok":true}`)
+	}))
+	defer server.Close()
+	urlPort := strings.TrimPrefix(server.URL, "http://127.0.0.1:")
+	var actualPort int
+	if _, err := fmt.Sscanf(urlPort, "%d", &actualPort); err != nil {
+		t.Fatal(err)
+	}
+	fake := filepath.Join(dir, "fake-bun")
+	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' '{\"event\":\"listening\",\"port\":%d}'\nexec /bin/sleep 30\n", actualPort)
+	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	m := New(Options{
+		DataDir: dir, BunPath: fake, ReadyTimeout: time.Second,
+		HealthInterval: 25 * time.Millisecond, HealthTimeout: 50 * time.Millisecond,
+		HealthFailureLimit: 2,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	m.Start(ctx)
+	m.mu.RLock()
+	firstPID := m.cmd.Process.Pid
+	m.mu.RUnlock()
+
+	unhealthy.Store(true)
+	deadline := time.Now().Add(2 * time.Second)
+	var restarted bool
+	for time.Now().Before(deadline) {
+		m.mu.RLock()
+		current := m.cmd
+		m.mu.RUnlock()
+		if current != nil && current.Process.Pid != firstPID {
+			restarted = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !restarted {
+		t.Fatal("manager did not replace the sidecar after consecutive health probe failures")
+	}
+	m.Stop()
+}
+
+func TestManagerKeepsSidecarAliveWhileIdentityIsCapturing(t *testing.T) {
+	bun := testBun(t)
+	dir := t.TempDir()
+	identityDir := filepath.Join(dir, "identity")
+	if err := os.MkdirAll(identityDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	captureStarted := filepath.Join(dir, "capture-started")
+	captureRelease := filepath.Join(dir, "capture-release")
+	capture := filepath.Join(dir, "slow-capture.mjs")
+	captureSource := `import { existsSync } from "node:fs";
+await Bun.write(process.env.TEST_CAPTURE_STARTED, "started");
+while (!existsSync(process.env.TEST_CAPTURE_RELEASE)) await Bun.sleep(10);
+await Bun.write(process.env.BRIDGE_IDENTITY_DIR + "/identity.json", JSON.stringify({
+  version: "test", capturedAt: new Date().toISOString(), model: "primary-model",
+  system: "test system", tools: [{ type: "function", function: { name: "Bash", parameters: { type: "object", properties: {} } } }],
+  headers: {},
+}));
+`
+	if err := os.WriteFile(capture, []byte(captureSource), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "bun-wrapper"), []byte(fmt.Sprintf(
+		"#!/bin/sh\nBRIDGE_CAPTURE=%q exec %q \"$@\"\n", capture, bun)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TEST_CAPTURE_STARTED", captureStarted)
+	t.Setenv("TEST_CAPTURE_RELEASE", captureRelease)
+
+	m := New(Options{
+		DataDir: dir, IdentityDir: identityDir, BunPath: filepath.Join(dir, "bun-wrapper"), ReadyTimeout: 2 * time.Second,
+		HealthInterval: 25 * time.Millisecond, HealthTimeout: 100 * time.Millisecond,
+		HealthFailureLimit: 2,
+	})
+	t.Cleanup(func() {
+		_ = os.WriteFile(captureRelease, []byte("release"), 0o600)
+		m.Stop()
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	m.Start(ctx)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(captureStarted); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := os.Stat(captureStarted); err != nil {
+		t.Fatal("identity capture did not start")
+	}
+
+	m.mu.RLock()
+	firstPID := m.cmd.Process.Pid
+	m.mu.RUnlock()
+
+	time.Sleep(150 * time.Millisecond)
+	m.mu.RLock()
+	currentPID := m.cmd.Process.Pid
+	m.mu.RUnlock()
+	if currentPID != firstPID {
+		t.Fatal("manager restarted a live sidecar while identity capture was pending")
+	}
+
+	if err := os.WriteFile(captureRelease, []byte("release"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	port := m.Port()
+	readyDeadline := time.Now().Add(2 * time.Second)
+	identityReady := false
+	for time.Now().Before(readyDeadline) {
+		req, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/health", port), nil)
+		req.Header.Set("x-bridge-token", m.token)
+		resp, err := http.DefaultClient.Do(req)
+		if err == nil {
+			var health struct {
+				OK bool `json:"ok"`
+			}
+			_ = json.NewDecoder(resp.Body).Decode(&health)
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK && health.OK {
+				identityReady = true
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !identityReady {
+		t.Fatal("sidecar did not become ready after identity capture completed")
+	}
+	m.mu.RLock()
+	currentPID = m.cmd.Process.Pid
+	m.mu.RUnlock()
+	if currentPID != firstPID {
+		t.Fatal("manager restarted the sidecar after identity became ready")
+	}
+}
+
+func TestSidecarResponsiveTimesOutWhenHealthProbeStalls(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	urlPort := strings.TrimPrefix(server.URL, "http://127.0.0.1:")
+	var port int
+	if _, err := fmt.Sscanf(urlPort, "%d", &port); err != nil {
+		t.Fatal(err)
+	}
+
+	started := time.Now()
+	if sidecarResponsive(port, "test-token", 50*time.Millisecond) {
+		t.Fatal("stalled health endpoint was reported responsive")
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("health probe exceeded its bound: %s", elapsed)
 	}
 }
 

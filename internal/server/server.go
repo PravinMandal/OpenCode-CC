@@ -34,6 +34,8 @@ type Server struct {
 	keepAliveOnce sync.Once
 	// maintenanceOnce guards against starting the retention loop twice.
 	maintenanceOnce sync.Once
+	// modelCatalogOnce guards against starting the catalogue refresher twice.
+	modelCatalogOnce sync.Once
 	// stopOnce guards closing done exactly once.
 	stopOnce sync.Once
 	// mu guards srv against the Start/Shutdown race: a signal can arrive
@@ -193,6 +195,9 @@ func (s *Server) Start(handler http.Handler) error {
 	// Hold upstream sockets warm so the first turn after an idle gap skips the
 	// ~610ms cold-connection handshake.
 	s.StartKeepAlive()
+	// Routing reads the live Zen catalogue; warm it now so the first request
+	// after a restart already has protocol and reasoning metadata.
+	s.StartModelCatalog()
 	// Bound the request log so SQLite does not grow without limit.
 	s.StartMaintenance()
 	return srv.ListenAndServe()

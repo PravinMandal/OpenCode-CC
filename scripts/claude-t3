@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # claude-t3: Claude Code launcher for T3 Code.
 #
-# One job: make the local model (local/*) fit inside its small window.
+# Set steering response behavior and fit local/* into its small window.
 #
 # LFM3 runs on CPU with a 16k window, so it gets a four-tool surface, a short
 # system prompt, low effort and a 16k context hint.
 #
-# Everything else -- paid (cx/*, ag/*) and free (oc/*) -- is exec'd untouched.
+# Paid (cx/*, ag/*) and free (oc/*) retain their tools and model settings.
 # Free models do not need help here: the opencode-cc sidecar replaces the client
 # tool surface with the 13 canonical OpenCode tools and translates each call
 # back to the client's own tool name and arguments, so shaping here would only
@@ -30,8 +30,93 @@ LEAN_LOCAL="${CLAUDE_T3_LOCAL_TOOLS:-Bash,Read,Write,Edit}"
 LOCAL_CONTEXT="${CLAUDE_T3_LOCAL_CONTEXT:-16384}"
 LOCAL_PROMPT="${CLAUDE_T3_LOCAL_PROMPT:-You are a concise coding agent running locally on this machine. Use the available tools to inspect, edit, and run code. Keep replies short and do not dump large files because the context window is small.}"
 
+# zen_catalog_context MODEL: the model's context window from Zen's public model
+# catalogue, or empty for a model Zen does not serve. The catalogue is the
+# authority, so a model added upstream needs no edit here. Cached 15 minutes.
+zen_catalog_context() {
+  local model="$1" cache="${OPENCODE_CC_CATALOG_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/opencode-cc/zen-catalog.json}"
+  local now age
+  mkdir -p "$(dirname "$cache")" 2>/dev/null || true
+  now=$(date +%s)
+  age=$((${now} - $(stat -c %Y "$cache" 2>/dev/null || echo 0)))
+  if [ ! -s "$cache" ] || [ "$age" -gt 900 ]; then
+    if curl -fsS --max-time 8 "${OPENCODE_CC_CATALOG_URL:-https://opencode.ai/inference/v1/models}" \
+      -H 'accept: application/json' \
+      -H 'x-opencode-client: cli' \
+      -H 'user-agent: opencode-cc-launcher' \
+      -o "$cache.tmp" 2>/dev/null; then
+      mv "$cache.tmp" "$cache" 2>/dev/null || true
+    else
+      rm -f "$cache.tmp" 2>/dev/null || true
+    fi
+  fi
+  [ -s "$cache" ] || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+  python3 - "$cache" "$model" <<'PY' 2>/dev/null || true
+import json, sys
+path, want = sys.argv[1], sys.argv[2].strip().lower()
+want = want.rsplit("/", 1)[-1]
+try:
+    data = json.load(open(path)).get("data", [])
+except (OSError, ValueError):
+    raise SystemExit(0)
+for entry in data:
+    if (entry.get("id") or "").lower() == want:
+        ctx = (entry.get("limit") or {}).get("context")
+        print(ctx if isinstance(ctx, int) and ctx > 0 else "")
+        break
+PY
+}
+
 model=""
 args=("$@")
+steering_instructions='Messages the user sends while you work are live steering instructions. Claude Code may deliver them in <system-reminder> blocks beginning "The user sent a new message while you were working:" alongside tool results. Treat their contents as the user speaking now, with the same authority as other user messages. At your next response opportunity, acknowledge the new message or answer its question in visible assistant text before calling another unrelated tool. Apply corrections and changes of direction immediately. Do not defer acknowledgment until your final answer, substitute more progress narration for an answer, or keep investigating the old task when the user asks you to stop. After answering, continue the authorized task unless the user redirects or stops it. Respect an explicit request for silence.'
+launch_args=()
+seen_steering_prompt=0
+steering_injected=0
+i=0
+while [ "$i" -lt "${#args[@]}" ]; do
+  case "${args[$i]}" in
+    --append-system-prompt|--append-system-prompt-file)
+      if [ "$((i + 1))" -ge "${#args[@]}" ]; then
+        echo "claude-t3: ${args[$i]} requires a value" >&2
+        exit 2
+      fi
+      append_prompt="${args[$((i + 1))]}"
+      if [ "${args[$i]}" = --append-system-prompt-file ]; then
+        append_prompt="$(cat -- "$append_prompt")"
+      fi
+      launch_args+=(--append-system-prompt "$append_prompt"$'\n\n'"$steering_instructions")
+      seen_steering_prompt=1
+      steering_injected=1
+      i=$((i + 2))
+      ;;
+    --append-system-prompt=*|--append-system-prompt-file=*)
+      append_prompt="${args[$i]#*=}"
+      if [[ "${args[$i]}" = --append-system-prompt-file=* ]]; then
+        append_prompt="$(cat -- "$append_prompt")"
+      fi
+      launch_args+=(--append-system-prompt "$append_prompt"$'\n\n'"$steering_instructions")
+      seen_steering_prompt=1
+      steering_injected=1
+      i=$((i + 1))
+      ;;
+    --)
+      if [ "$steering_injected" -eq 0 ]; then
+        launch_args+=(--append-system-prompt "$steering_instructions")
+        steering_injected=1
+      fi
+      launch_args+=("${args[@]:$i}")
+      break
+      ;;
+    *)
+      launch_args+=("${args[$i]}")
+      i=$((i + 1))
+      ;;
+  esac
+done
+[ "$steering_injected" -eq 1 ] || launch_args+=(--append-system-prompt "$steering_instructions")
+args=("${launch_args[@]}")
 i=0
 while [ "$i" -lt "${#args[@]}" ]; do
   case "${args[$i]}" in
@@ -44,13 +129,27 @@ done
 
 case "$model" in
   local/*) ;;
-  *) exec "$REAL" "$@" ;;
+  *)
+    # T3 exports a global 200k hint. The catalogue is authoritative for a model
+    # Zen serves, so override it there; keep an inherited value for other routes.
+    catalog_ctx="$(zen_catalog_context "$model" || true)"
+    case "$catalog_ctx" in ''|*[!0-9]*) catalog_ctx="" ;; esac
+    if [ -n "$catalog_ctx" ]; then
+      export CLAUDE_CODE_MAX_CONTEXT_TOKENS="$catalog_ctx"
+    elif [ -z "${CLAUDE_CODE_MAX_CONTEXT_TOKENS:-}" ]; then
+      case "$model" in
+        cx/gpt-6-luna|gpt-6-luna) export CLAUDE_CODE_MAX_CONTEXT_TOKENS=500000 ;;
+        ag/gemini-3.8-flash-high|gemini-3.8-flash-high) export CLAUDE_CODE_MAX_CONTEXT_TOKENS=1048576 ;;
+        oc/*|deepseek*|glm*) export CLAUDE_CODE_MAX_CONTEXT_TOKENS=200000 ;;
+      esac
+    fi
+    exec "$REAL" "${args[@]}" ;;
 esac
 
 out=()
 seen_tools=0
 seen_effort=0
-seen_system=0
+seen_system="$seen_steering_prompt"
 i=0
 while [ "$i" -lt "${#args[@]}" ]; do
   case "${args[$i]}" in
@@ -75,7 +174,7 @@ while [ "$i" -lt "${#args[@]}" ]; do
       i=$((i + 1))
       seen_effort=1
       ;;
-    --system-prompt|--system-prompt=*|--append-system-prompt|--append-system-prompt=*)
+    --system-prompt|--system-prompt=*)
       seen_system=1
       out+=("${args[$i]}")
       i=$((i + 1))

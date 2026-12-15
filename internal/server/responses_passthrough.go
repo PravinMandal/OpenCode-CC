@@ -46,11 +46,11 @@ func (s *Server) proxyResponsesPassthrough(
 		return
 	}
 	upstreamStream := in.Stream
-	if proxy.IsFreeModel(targetModel) {
-		// This lane posts to /v1/responses, which the Bun sidecar does not
-		// carry (it proxies Chat Completions only). The free-tier marker tools
-		// are therefore still required here even when the sidecar is ready;
-		// skipping them would send a bare Responses request to the gate.
+	if proxy.IsFreeModel(targetModel) && !s.nativeTransportReady() {
+		// Direct fallback only. When the Bun sidecar is ready it owns the
+		// free Responses lane (canonical identity, tool surface and quota
+		// recovery), and the marker tools below would be replaced there
+		// anyway.
 		upBody, err = proxy.PrepareFreeResponsesBody(upBody)
 		if err != nil {
 			writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error",
@@ -72,14 +72,19 @@ func (s *Server) proxyResponsesPassthrough(
 
 	upURL := strings.TrimRight(upstream, "/") + "/v1/responses"
 
-	select {
-	case museSparkUpstreamSlots <- struct{}{}:
-		defer func() { <-museSparkUpstreamSlots }()
-	case <-r.Context().Done():
-		writeOpenAIError(w, http.StatusBadGateway, "api_error", "client went away while queued for upstream slot")
-		s.logFailed(r.Context(), r, incomingModel, targetModel, in.Stream,
-			http.StatusBadGateway, "queue wait canceled", reqBody, time.Since(start))
-		return
+	// Same reasoning as the Anthropic bridge: the two-slot gate exists to keep
+	// a direct free-tier Responses burst from tripping Zen's gate. With the
+	// sidecar carrying the lane, it does its own pacing and recovery.
+	if !s.nativeTransportReady() {
+		select {
+		case museSparkUpstreamSlots <- struct{}{}:
+			defer func() { <-museSparkUpstreamSlots }()
+		case <-r.Context().Done():
+			writeOpenAIError(w, http.StatusBadGateway, "api_error", "client went away while queued for upstream slot")
+			s.logFailed(r.Context(), r, incomingModel, targetModel, in.Stream,
+				http.StatusBadGateway, "queue wait canceled", reqBody, time.Since(start))
+			return
+		}
 	}
 
 	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, upURL, bytes.NewReader(upBody))

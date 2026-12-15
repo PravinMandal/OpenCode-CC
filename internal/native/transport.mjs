@@ -959,8 +959,11 @@ function upstreamHeaders(modelName, sessionId, credentialOverride = "") {
   if (credentialOverride) {
     const fp = credentialFingerprint(false, credentialOverride);
     if (foreignCredentials.has(fp)) {
+      // Every account-scoped identity header, not just the org id: a project
+      // from another account is the same kind of lie to upstream.
       headers.delete("x-opencode-org-id");
       headers.delete("x-opencode-workspace-id");
+      headers.delete("x-opencode-project");
     }
   }
   const key = liveCredential(false, credentialOverride);
@@ -1326,8 +1329,303 @@ function normalize(raw) {
   return { body: JSON.stringify(parsed), wantsStream, shape };
 }
 
-// ------------------------------------------------------------------- routing
-// Mark every sidecar-generated 5xx. The Go layer retries an upstream 5xx once
+// ------------------------------------------------------------ responses lane
+// Some Zen models are served only on /openai/v1/responses: the catalogue's
+// `recommended_api` says so, never a model-name prefix. The free tier
+// fingerprints a Responses request exactly as it fingerprints Chat
+// Completions, so this lane rebuilds the stock client's shape — the canonical
+// prompt as the first `developer` input item and the canonical toolset as flat
+// Responses tools — while keeping the caller's own history and system items.
+// The chat lane above is untouched.
+
+const RESPONSES_ENDPOINT = process.env.BRIDGE_RESPONSES_ENDPOINT ||
+  "https://opencode.ai/inference/openai/v1/responses";
+
+const isResponsesEndpoint = endpoint => /\/responses$/.test(String(endpoint || ""));
+
+// identityForProtocol returns the capture for this model when it was taken
+// with the given protocol. Older capture files predate the `protocol` field,
+// so the endpoint decides. The prompt text is protocol independent; only the
+// endpoint and the tool shape differ.
+function identityForProtocol(model, protocol) {
+  const ident = specificModelIdentity(model);
+  if (!ident) return null;
+  const captured = ident.protocol ||
+    (isResponsesEndpoint(ident.endpoint) ? "responses" : "chat");
+  return captured === protocol ? ident : null;
+}
+
+function responsesText(item) {
+  const content = item?.content;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map(part => (typeof part === "string" ? part : part?.text || ""))
+    .filter(Boolean).join("\n");
+}
+
+// flatTools converts a captured canonical tool list into the flat Responses
+// shape. An already-flat tool passes through untouched.
+function flatTools(tools) {
+  const out = [];
+  for (const tool of tools || []) {
+    if (tool?.type === "function" && tool.name) { out.push(tool); continue; }
+    const fn = tool?.function || tool;
+    if (!fn?.name) continue;
+    const flat = {
+      type: "function",
+      name: fn.name,
+      parameters: fn.parameters || { type: "object", properties: {} },
+    };
+    if (fn.description) flat.description = fn.description;
+    if (fn.strict !== undefined) flat.strict = fn.strict;
+    out.push(flat);
+  }
+  return out;
+}
+
+// canonicalPrompt mirrors the chat lane: the captured prompt with today's
+// date, the model id renamed when no capture exists for this model yet, and
+// the <env> block rebuilt from the caller's own working directory.
+function canonicalPrompt(model, items) {
+  let base = specificModelIdentity(model)?.system || identity?.system || "";
+  if (!base) return "";
+  const clean = cleanModelName(model);
+  if (clean && !hasSpecificModelIdentity(model)) {
+    base = base.replace(/^(\s*-\s*Model ID:\s*).*$/m, (_, prefix) => prefix + clean);
+  }
+  return applyEnv(base.replace(
+    /^Today's date: .*$/m, `Today's date: ${new Date().toDateString()}`),
+    clientEnv(items || []));
+}
+
+// normalizeResponses rewrites a forwarded Responses body into the stock
+// client's shape. It accepts a real Responses body or a Chat Completions body
+// whose model the catalogue routed to this protocol.
+function normalizeResponses(raw) {
+  const parsed = JSON.parse(raw);
+  if (!identity) throw new Error("no opencode identity captured yet");
+  const model = parsed.model;
+  const modelClean = cleanModelName(model);
+  if (modelClean) requestedModels.add(modelClean);
+  else if (model) log({ event: "model_name_rejected", model: String(model).slice(0, 120) });
+
+  let items;
+  if (Array.isArray(parsed.input)) items = parsed.input;
+  else if (typeof parsed.input === "string") items = [{ role: "user", content: parsed.input }];
+  else if (Array.isArray(parsed.messages)) items = parsed.messages.map(m => ({
+    type: "message",
+    role: m.role === "tool" ? "user" : m.role,
+    content: typeof m.content === "string"
+      ? [{ type: m.role === "assistant" ? "output_text" : "input_text", text: m.content }]
+      : m.content,
+  }));
+  else throw new Error("input must be an array of Responses input items");
+  if (typeof parsed.instructions === "string" && parsed.instructions) {
+    items = [{ type: "message", role: "developer", content: parsed.instructions }, ...items];
+  }
+
+  const canonical = canonicalPrompt(model, items);
+  const identSystem = specificModelIdentity(model)?.system || identity?.system || "";
+  const isCanonical = item => {
+    const text = responsesText(item);
+    return text !== "" && (text === identSystem || text === canonical || text === identity?.system);
+  };
+  const clientSystem = items.filter(it => it?.role === "developer" || it?.role === "system");
+  const rest = items.filter(it => !clientSystem.includes(it));
+  parsed.input = [
+    { type: "message", role: "developer", content: canonical },
+    ...clientSystem.filter(it => !isCanonical(it)),
+    ...rest,
+  ];
+  if (parsed.input.length < 2) throw new Error("input has no conversation after normalization");
+
+  // Canonical tools only: the tool surface is part of the cached prefix, and
+  // the gate answers FreeUsageLimitError for an unknown one.
+  const captured = identityForProtocol(modelClean, "responses");
+  const canonicalTools = flatTools(
+    captured?.tools || specificModelIdentity(model)?.tools || identity.tools || []);
+  const clientNames = new Set(
+    (parsed.tools || []).map(toolName).map(shortToolName).filter(Boolean));
+  const runnable = KEEP_DEAD_TOOLS
+    ? canonicalTools : canonicalTools.filter(t => clientCanRun(t.name, clientNames));
+  const unavailable = canonicalTools.filter(t => !clientCanRun(t.name, clientNames));
+  if (unavailable.length) {
+    log({
+      event: KEEP_DEAD_TOOLS ? "tools_unavailable_noted" : "tools_unavailable_pruned",
+      protocol: "responses", model: parsed.model, kept: runnable.length,
+      unavailable: unavailable.map(t => t.name).slice(0, 8),
+    });
+    // The canonical prompt is the fingerprint and stays intact, but it
+    // advertises tools this client cannot run. Say so once, right after it.
+    parsed.input.splice(1, 0, {
+      role: "developer",
+      content: "[opencode-cc] These tools are described above but are NOT available " +
+        `in this client: ${unavailable.map(t => t.name).join(", ")}. ` +
+        "Do not call them; use only the tools present in this request's tool list.",
+    });
+  }
+  if (runnable.length) parsed.tools = runnable; else delete parsed.tools;
+  if (parsed.tools && parsed.tool_choice === undefined) parsed.tool_choice = "auto";
+
+  // The stock client always streams and the Go layer parses the stream. A
+  // caller that asked for one JSON object is served by local aggregation.
+  const wantsStream = parsed.stream !== false;
+  parsed.stream = true;
+  if (parsed.store === undefined) parsed.store = false;
+  if (parsed.include === undefined) parsed.include = ["reasoning.encrypted_content"];
+  if (parsed.max_output_tokens === undefined && Number(parsed.max_tokens) > 0) {
+    parsed.max_output_tokens = parsed.max_tokens;
+  }
+  delete parsed.max_tokens;
+  delete parsed.instructions;
+  if (!parsed.prompt_cache_key) parsed.prompt_cache_key = newSessionId();
+
+  const shape = {
+    protocol: "responses", input: parsed.input.length,
+    tools: (parsed.tools || []).length, toolChars: JSON.stringify(parsed.tools || []).length,
+  };
+  if (shape.toolChars > MAX_TOOL_CHARS) {
+    log({ event: "shape_rejected", reason: "tool_surface_too_large", ...shape, max: MAX_TOOL_CHARS });
+    throw new Error(`tool surface too large: ${shape.toolChars} chars exceeds ${MAX_TOOL_CHARS}`);
+  }
+  return { body: JSON.stringify(parsed), wantsStream, shape };
+}
+
+// upstreamResponses posts a normalized Responses body and relays the result.
+// SSE frames are never rewritten here: the Go layer parses the real stream, so
+// what the model sent is what the caller reads.
+async function upstreamResponses(body, inbound, meta, lease) {
+  const credentialOverride = inboundCredential(inbound);
+  const endpoint = identityForProtocol(meta?.model, "responses")?.endpoint ||
+    (isResponsesEndpoint(identity?.endpoint) ? identity.endpoint : RESPONSES_ENDPOINT);
+  let sessionId = lease.id;
+  let resetDone = false;
+  let accountRecaptureDone = false;
+  let socketRetries = 0;
+  let last429 = null;
+  let last429Text = "";
+  const totalDeadline = Number(meta.started || Date.now()) + HEADER_TIMEOUT + TRANSPORT_RETRY_BUDGET_MS;
+
+  for (let attempt = 1; ; attempt++) {
+    await paceStart();
+    const attemptBudget = Math.max(1_000, totalDeadline - Date.now());
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.min(HEADER_TIMEOUT, attemptBudget));
+    let response;
+    try {
+      response = await fetch(endpoint, {
+        method: "POST",
+        headers: upstreamHeaders(meta?.model, sessionId, credentialOverride),
+        body,
+        signal: AbortSignal.any([inbound.signal, controller.signal]),
+      });
+    } catch (error) {
+      if (inbound.signal.aborted) throw error;
+      if (controller.signal.aborted) throw new Error("upstream header timeout");
+      // A reset changes the egress while a request is in flight, so the next
+      // attempt can die on a stale socket.
+      if (socketRetries++ >= 1) throw error;
+      log({ event: "responses_transport_retry", ...meta, attempt, error: String(error) });
+      continue;
+    } finally {
+      clearTimeout(timer);
+    }
+
+    // A pooled key can belong to a different account than the one whose request
+    // shape was captured. The bearer key selects the workspace, so this
+    // account's org header is what triggers "Workspace access denied": learn
+    // the key as foreign (upstreamHeaders then drops the header), move it to
+    // its own lease lane and retry once.
+    if (response.status === 403 && credentialOverride) {
+      const text403 = await response.text();
+      if (/workspace|access denied|wrong workspace/i.test(text403)) {
+        const fp = credentialFingerprint(false, credentialOverride);
+        if (!foreignCredentials.has(fp)) {
+          foreignCredentials.add(fp);
+          sessionId = leaseFor(inbound, credentialOverride).id;
+          log({ event: "credential_account_mismatch", ...meta, attempt, body: text403.slice(0, 200) });
+          continue;
+        }
+      }
+      return relayText(text403, response);
+    }
+    // Standalone use resolves the live credential itself, so a workspace 403
+    // means the captured identity belongs to a previous account: recapture once.
+    if (response.status === 403 && !accountRecaptureDone) {
+      const text = await response.text();
+      if (/workspace|access denied|wrong workspace|forbidden/i.test(text)) {
+        accountRecaptureDone = true;
+        log({ event: "identity_account_mismatch", ...meta, attempt, body: text.slice(0, 200) });
+        await refreshIdentity("account_mismatch");
+        continue;
+      }
+      return relayText(text, response);
+    }
+
+    if (response.status !== 429) {
+      // An upstream error body must keep its own status: aggregating a 400 into
+      // a fake "no completed response" 502 hides the provider's message.
+      if (!response.ok) {
+        const text = await response.text();
+        log({ event: "responses_upstream_error", ...meta, attempt,
+          status: response.status, body: text.slice(0, 300) });
+        return relayText(text, response);
+      }
+      return meta.wantsStream ? tap(response, { ...meta, protocol: "responses" })
+        : aggregateResponses(response, { ...meta, protocol: "responses" });
+    }
+
+    last429 = response;
+    last429Text = await response.text();
+    log({ event: "upstream_429", ...meta, protocol: "responses", attempt,
+      body: last429Text.slice(0, 400) });
+    // Go is already rotating keys for this request; a radio cycle per key
+    // would leave the phone offline and still return 429.
+    if (headerValue(inbound, "x-bridge-no-reset") === "1") {
+      return passThrough429(response, last429Text, "skipped");
+    }
+    if (resetDone || totalDeadline - Date.now() <= 0) {
+      return passThrough429(last429, last429Text, "failed");
+    }
+    resetDone = true;
+    forgetLease(sessionId);
+    const reset = await recoverQuota({ ...meta, protocol: "responses" });
+    log({ event: "quota_reset_result", ...meta, protocol: "responses", ...reset });
+    if (!reset.ok) return passThrough429(last429, last429Text, reset.how || "failed");
+    sessionId = newSessionId();
+  }
+}
+
+// aggregateResponses turns a Responses SSE stream into the single JSON object
+// a non-streaming caller expects: the payload of the terminal
+// `response.completed` event.
+async function aggregateResponses(response, meta) {
+  const buffered = await readTextCapped(response, MAX_AGGREGATE_BYTES);
+  if (buffered.tooLarge) {
+    log({ event: "upstream_aggregate_too_large", ...meta, cap: MAX_AGGREGATE_BYTES });
+    return json({ error: { type: "upstream_too_large", message: "upstream response exceeded the aggregate cap" } }, 502);
+  }
+  let completed = null;
+  for (const line of buffered.text.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("data:")) continue;
+    const data = trimmed.slice(5).trim();
+    if (!data || data === "[DONE]") continue;
+    let event;
+    try { event = JSON.parse(data); } catch { continue; }
+    if (event.type === "response.completed" && event.response) completed = event.response;
+    else if (event.type === "error" || event.type === "response.failed") {
+      return json({ error: event.error || { type: "server_error", message: "upstream response failed" } }, 502);
+    }
+  }
+  if (!completed) {
+    log({ event: "responses_aggregate_empty", ...meta });
+    return json({ error: { type: "server_error", message: "upstream returned no completed response" } }, 502);
+  }
+  return json(completed, 200);
+}
+
 // for direct Zen traffic, but this sidecar has already applied its own bounded
 // retry and deadline; retrying it there doubled the stall and the inflight
 // slot. The header lets the Go layer treat it as final.
@@ -1392,6 +1690,43 @@ function tap(response, meta) {
   const headers = new Headers(response.headers);
   for (const key of ["content-length", "content-encoding", "connection", "transfer-encoding"]) headers.delete(key);
   return new Response(stream, { status: response.status, headers });
+}
+
+function holdInflightUntilBodyEnds(response, release) {
+  if (!response.body) {
+    release();
+    return response;
+  }
+
+  const reader = response.body.getReader();
+  let released = false;
+  const finish = () => {
+    if (released) return;
+    released = true;
+    try { reader.releaseLock(); } catch {}
+    release();
+  };
+  const body = new ReadableStream({
+    async pull(controller) {
+      try {
+        const item = await reader.read();
+        if (item.done) {
+          controller.close();
+          finish();
+          return;
+        }
+        controller.enqueue(item.value);
+      } catch (error) {
+        controller.error(error);
+        finish();
+      }
+    },
+    async cancel(reason) {
+      try { await reader.cancel(reason); }
+      finally { finish(); }
+    },
+  });
+  return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
 }
 
 // Upstream is always asked for SSE (see normalize). Rebuild a non-stream
@@ -2188,7 +2523,7 @@ const server = Bun.serve({
     }
     if (request.method === "GET" && url.pathname === "/health") {
       return json({
-        ok: Boolean(identity), port: server.port, inflight,
+        alive: true, ok: Boolean(identity), port: server.port, inflight,
         pacing: { minStartGapMs: MIN_START_GAP_MS, headerTimeoutMs: HEADER_TIMEOUT },
         tools: { canonicalOnly: !CLIENT_TOOL_EXTRAS },
         quota: {
@@ -2221,7 +2556,12 @@ const server = Bun.serve({
     if (request.method === "GET" && (url.pathname === "/v1/models" || url.pathname === "/models")) {
       return new Response(await models(), { headers: { "content-type": "application/json" } });
     }
-    if (request.method !== "POST" || !url.pathname.endsWith("/chat/completions")) {
+    // Two lanes. The catalogue decides which upstream protocol a model uses,
+    // and the Go layer calls the matching path: /v1/chat/completions or
+    // /v1/responses. Both lanes apply the same canonical identity.
+    const isResponsesLane = request.method === "POST" && url.pathname.endsWith("/responses");
+    const isChatLane = request.method === "POST" && url.pathname.endsWith("/chat/completions");
+    if (!isResponsesLane && !isChatLane) {
       return json({ error: { type: "not_found", message: `no route ${request.method} ${url.pathname}` } }, 404);
     }
     if (!identity) return json({ error: { type: "unavailable", message: "opencode identity not captured yet" } }, 503);
@@ -2233,11 +2573,19 @@ const server = Bun.serve({
     let model = "-";
     const started = Date.now();
     inflight++;
+    let streamOwnsSlot = false;
+    let slotReleased = false;
+    const releaseSlot = () => {
+      if (slotReleased) return;
+      slotReleased = true;
+      inflight = Math.max(0, inflight - 1);
+    };
     try {
       await ensureIdentityForCredential(inboundCredential(request));
       let normalized;
       try {
-        normalized = normalize(await request.text());
+        const raw = await request.text();
+        normalized = isResponsesLane ? normalizeResponses(raw) : normalize(raw);
       } catch (error) {
         return json({ error: { type: "invalid_request_error", message: String(error?.message || error) } }, 400);
       }
@@ -2261,15 +2609,26 @@ const server = Bun.serve({
         } catch (error) { log({ event: "trace_failed", error: String(error) }); }
       }
 
-      return await upstream(body, request, {
-        model, started, bytes: body.length, wantsStream: normalized.wantsStream, shape: normalized.shape,
-      }, leaseFor(request, inboundCredential(request)));
+      const meta = {
+        model, started, bytes: body.length,
+        wantsStream: normalized.wantsStream, shape: normalized.shape,
+      };
+      const lease = leaseFor(request, inboundCredential(request));
+      const response = isResponsesLane
+        ? await upstreamResponses(body, request, meta, lease)
+        : await upstream(body, request, meta, lease);
+      if (response.body) {
+        streamOwnsSlot = true;
+        return holdInflightUntilBodyEnds(response, releaseSlot);
+      }
+      return response;
     } catch (error) {
       if (request.signal.aborted) return new Response(null, { status: 499 });
-      log({ event: "transport_failure", model, ms: Date.now() - started, error: String(error) });
+      log({ event: "transport_failure", model, lane: isResponsesLane ? "responses" : "chat",
+        ms: Date.now() - started, error: String(error) });
       return json({ error: { type: "server_error", message: "upstream transport failed" } }, 502);
     } finally {
-      inflight--;
+      if (!streamOwnsSlot) releaseSlot();
     }
   },
 });

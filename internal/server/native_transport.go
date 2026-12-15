@@ -139,7 +139,7 @@ func (s *Server) nativeTransportReady() bool {
 		if token != "" {
 			req.Header.Set("x-bridge-token", token)
 		}
-		client := &http.Client{Timeout: 700 * time.Millisecond}
+		client := &http.Client{Timeout: 2 * time.Second}
 		if resp, doErr := client.Do(req); doErr == nil {
 			var body struct {
 				OK bool `json:"ok"`
@@ -158,7 +158,8 @@ func (s *Server) nativeTransportReady() bool {
 }
 
 func (t *nativeTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	if !isZenChatCompletion(r) || r.GetBody == nil {
+	lane, ok := zenFreeLane(r)
+	if !ok || r.GetBody == nil {
 		return t.base.RoundTrip(r)
 	}
 	body, err := r.GetBody()
@@ -182,6 +183,9 @@ func (t *nativeTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nativeUnavailable(r, err), nil
 	}
+	// The sidecar carries one route per protocol and applies the same canonical
+	// identity to both, so the lane decides the path.
+	u.Path = sidecarPath(lane)
 
 	local := r.Clone(r.Context())
 	local.URL = u
@@ -345,17 +349,33 @@ func (t *nativeTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return resp, nil
 }
 
-func isZenChatCompletion(r *http.Request) bool {
+// zenFreeLane reports which free-tier protocol an upstream request uses. Zen
+// serves free models on both /v1/chat/completions and /v1/responses, and the
+// model catalogue decides which one a given model needs; this matcher only
+// recognises the URLs, so a path Zen later adds is never silently intercepted.
+func zenFreeLane(r *http.Request) (string, bool) {
 	if r.Method != http.MethodPost || r.URL == nil || r.URL.Scheme != "https" || r.URL.Host != "opencode.ai" {
-		return false
+		return "", false
 	}
 	switch r.URL.Path {
 	case "/inference/v1/chat/completions",
 		"/inference/openai/v1/chat/completions",
 		"/zen/v1/chat/completions":
-		return true
+		return proxy.ProtocolChat, true
+	case "/inference/v1/responses",
+		"/inference/openai/v1/responses",
+		"/zen/v1/responses":
+		return proxy.ProtocolResponses, true
 	}
-	return false
+	return "", false
+}
+
+// sidecarPath maps a protocol lane onto the sidecar route that serves it.
+func sidecarPath(lane string) string {
+	if lane == proxy.ProtocolResponses {
+		return "/v1/responses"
+	}
+	return "/v1/chat/completions"
 }
 
 // nativeUnavailable turns a sidecar failure into a response the client can

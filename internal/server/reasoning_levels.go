@@ -33,10 +33,13 @@ import (
 // effort scales (ordered low to high). muse-spark probed 2026-09-15:
 // minimal/low/medium/high/xhigh all 200; none/max/unknown/cased variants
 // all 400 (max is listed upstream but rejected — excluded on purpose).
+// muse-ember 1.1 advertises minimal/low/medium/high/xhigh/max in the Zen
+// model catalog (verified 2026-12-15); unlike muse-spark, max is supported.
 var builtinEffortFamilies = []struct {
 	prefix string
 	levels []string
 }{
+	{"muse-ember", []string{"minimal", "low", "medium", "high", "xhigh", "max"}},
 	{"muse-spark", []string{"minimal", "low", "medium", "high", "xhigh"}},
 }
 
@@ -91,6 +94,23 @@ func (c *EffortLevelsCache) LevelsForModel(model string) []string {
 	for _, fam := range builtinEffortFamilies {
 		if strings.HasPrefix(lower, fam.prefix) {
 			return append([]string(nil), fam.levels...)
+		}
+	}
+	// A model with no live-probed family row still has a scale in the Zen
+	// catalogue, which is how a new drop becomes usable without a code change.
+	// `none` and `max` are stripped: the catalogue advertises names some models
+	// then reject with HTTP 400 (verified on muse-spark), so only a probed
+	// family row above may expose them.
+	if catalog := proxy.CatalogEfforts(model); len(catalog) > 0 {
+		out := make([]string, 0, len(catalog))
+		for _, lv := range catalog {
+			if strings.EqualFold(lv, "none") || strings.EqualFold(lv, "max") {
+				continue
+			}
+			out = append(out, lv)
+		}
+		if len(out) > 0 {
+			return out
 		}
 	}
 	return append([]string(nil), proxy.DefaultReasoningLevels...)
@@ -261,7 +281,7 @@ func (s *Server) effortForRequest(path, targetModel string, reqBody []byte) stri
 		if err := json.Unmarshal(reqBody, &probe); err != nil {
 			return ""
 		}
-		if !proxy.IsResponsesNativeModel(targetModel) {
+		if proxy.ProtocolForModel(targetModel) != proxy.ProtocolResponses {
 			// Mirror the chat builder: an explicit budget on an enabled thinking
 			// mapping pins reasoning_effort; a reasoning_effort mapping takes
 			// output_config.effort; a thinking/thinking_budget mapping takes its
