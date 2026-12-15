@@ -56,6 +56,8 @@ token Claude Code sends.
   "listen_addr": "127.0.0.1:8787",
   "upstream_base": "https://opencode.ai/inference",
   "native_anthropic": true,
+  "panel_token": "<random panel secret>",
+  "require_api_key": true,
   "zen_api_key": "env:OPENCODE_CC_KEY_1",
   "upstreams": [
     {"base_url": "https://opencode.ai/inference", "api_key": "env:OPENCODE_CC_KEY_1", "name": "native-opencode-1", "enabled": true},
@@ -89,6 +91,23 @@ before running the exe):
 ```powershell
 schtasks /Create /TN opencode-cc /SC ONLOGON /RL LIMITED /F /TR "powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File %USERPROFILE%\Projects\OpenCode-CC\contrib\windows\run-opencode-cc.ps1"
 ```
+
+The relay does not invent a client key. Create one once it is running and keep
+it in `cpa-relay-key.json` (the wrapper and Claude Code both read `plain_key`
+from there):
+
+```powershell
+$root = "$env:USERPROFILE\.config\opencode-cc"
+$panel = "<the panel_token from config.json>"
+$created = Invoke-RestMethod http://127.0.0.1:8787/api/keys -Method Post `
+  -Headers @{ authorization = "Bearer $panel" } -ContentType "application/json" `
+  -Body '{"name":"claude-code"}'
+$created | ConvertTo-Json | Set-Content "$root\cpa-relay-key.json"
+$created | Select-Object id, name, plain_key
+```
+
+With `require_api_key` false the token is optional; the loopback listener is
+then open to every local process, so keep it true.
 
 ## claude-oc.exe
 
