@@ -9,6 +9,12 @@ keep their historical names for drop-in compatibility.
 
 **Installing this fork on another laptop? Start with [the complete setup and agent handoff](docs/setup/FRIENDS.md).** It covers the exact Claude → patched CPA → relay → Bun helper chain, optional WARP/phone egress, Telegram recovery, credentials, tests and rollback.
 
+**On Windows? Give your agent [docs/setup/WINDOWS-QUICKSTART.md](docs/setup/WINDOWS-QUICKSTART.md).** One `git clone`, paste the prompt in that file, and the agent asks you only for your OpenCode Zen API key(s) — 1, 2, 3, any number — plus an optional Telegram bot token and your local router (VansRouter / OmniRouter / CLI Proxy API) details. Prebuilt `opencode-cc.exe` / `claude-oc.exe` and the free-tier identity captures ship in the repo, so no Go build and no OpenCode install are needed; Bun + Node are the only prerequisites.
+
+**On Windows? Give your agent [docs/setup/WINDOWS-QUICKSTART.md](docs/setup/WINDOWS-QUICKSTART.md).** One `git clone`, paste the prompt in that file, and the agent asks you only for your OpenCode Zen API key(s) — 1, 2, 3, any number — plus an optional Telegram bot token and your local router (VansRouter / OmniRouter / CLI Proxy API) details. Prebuilt `opencode-cc.exe` / `claude-oc.exe` and the free-tier identity captures ship in the repo, so no Go build and no OpenCode install are needed; Bun + Node are the only prerequisites.
+
+**On Windows? Give your agent [docs/setup/WINDOWS-QUICKSTART.md](docs/setup/WINDOWS-QUICKSTART.md).** One `git clone`, paste the prompt in that file, and the agent asks you only for your OpenCode Zen API key(s) — 1, 2, 3, any number — plus an optional Telegram bot token and your local router (VansRouter / OmniRouter / CLI Proxy API) details. Prebuilt `opencode-cc.exe` / `claude-oc.exe` and the free-tier identity captures ship in the repo, so no Go build and no OpenCode install are needed; Bun + Node are the only prerequisites.
+
 > An Anthropic/OpenAI-to-OpenCode Zen multi-protocol bridge proxy with an embedded web dashboard.
 
 `opencode-cc` is a high-performance Go proxy that exposes both the **Anthropic Messages API** and the
