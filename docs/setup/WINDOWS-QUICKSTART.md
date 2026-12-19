@@ -75,7 +75,17 @@ CHECKPOINTS (work in order; report pass/fail with one line of evidence each):
      claude --model oc/muse-ember-1.1-free -p "Reply with exactly MUSE-OK"       -> MUSE-OK
      claude --model local/<volunteered-model> -p "Reply with exactly LOCAL-OK"   # only if volunteered
 
-4. Reboot survival — the installer registered a logon scheduled task
+4. Phone reset (only when Telegram was configured) — the installer pushed
+   contrib\windows\phone\* to /data/local/tmp/ over ADB. Walk me through the
+   MacroDroid macro in the "Phone IP-reset" section of this file (trigger:
+   Telegram notification with text exactly "network-reset"; action: Shizuku
+   shell script `sh /data/local/tmp/opencode-reset.sh`), confirm Shizuku is
+   running with MacroDroid granted, then test once: send the bot
+   "network-reset" and confirm mobile data cycles and the public IP changes.
+   Report the before/after IPs as evidence. Never fake this — if the macro
+   does not fire, say so with the exact notification/macro settings you used.
+
+5. Reboot survival — the installer registered a logon scheduled task
    "opencode-cc". Tell me to reboot, then verify without starting anything
    by hand:
      Invoke-WebRequest http://127.0.0.1:8787/healthz   -> 200
@@ -103,9 +113,92 @@ installer non-interactively with the env vars above and `-SkipLocal`
   `oc/muse-ember-1.1-free`, `local/<your-model>`.
 - Plain terminal OpenCode: add the `zen` provider from
   [the Muse-in-plain-OpenCode section of NATIVE_FREE_TIER.md](NATIVE_FREE_TIER.md#muse-ember-in-plain-opencode).
-- Phone IP-reset: if Telegram was configured, your phone needs an automation
-  (e.g. MacroDroid) that reacts to the `network-reset` message by toggling
-  mobile data. Without it the relay logs the 429 and retries next request.
+- Phone IP-reset: if Telegram was configured, your phone needs the MacroDroid
+  macro below. Without it the relay logs the 429 and retries next request.
 - More keys later: edit `%USERPROFILE%\.config\opencode-cc\env` (add
   `OPENCODE_CC_KEY_N=…`) and add a matching upstream entry in `config.json`.
   Unset `env:` entries are skipped, so partial pools are safe.
+
+## Phone IP-reset (MacroDroid + Shizuku) — required for automatic 429 recovery
+
+How it works on the reference phone (verified live, Xiaomi/Android 16):
+the relay’s reset engine sends a Telegram message whose text is **exactly**
+`network-reset` → MacroDroid’s notification trigger matches that exact text →
+MacroDroid runs a Shizuku-backed shell script → `svc data disable; sleep 1;
+svc data enable` cycles the cellular PDN → the phone hotspot hands the laptop
+a new public IPv4 **and** IPv6 /64 → the engine verifies both changed.
+
+The exact text matters: `network-reset 02:31` does **not** fire the macro.
+`telegram-alert.json` therefore uses `message: "network-reset"` with
+`appendTimestamp: false`. The Telegram chat must post a real notification
+(not muted, not DND, chat not open) or MacroDroid never sees it.
+
+Phone files (shipped in `contrib/windows/phone/`, pushed by the installer):
+
+| File on phone | Purpose |
+|---|---|
+| `/data/local/tmp/rish_shizuku.dex` | Shizuku shell loader (rish) |
+| `/data/local/tmp/opencode-reset.sh` | `RISH_APPLICATION_ID=com.arlosoft.macrodroid`, runs the `svc data` cycle via Shizuku app_process |
+| `/data/local/tmp/shizuku-watchdog.sh` | restarts `shizuku_server` every 30s if it dies |
+
+Macro to create in MacroDroid (one-time, ~2 minutes):
+
+1. Install **Shizuku** and **MacroDroid** (and Telegram). Start Shizuku
+   (Wireless debugging / USB), grant MacroDroid Shizuku permission.
+2. MacroDroid → Add macro:
+   - **Trigger:** Notification received → Application: Telegram →
+     Text contains/content is exactly `network-reset`.
+   - **Action:** Shell script (Shizuku) → run
+     `sh /data/local/tmp/opencode-reset.sh`.
+3. Allow MacroDroid: notification access, battery-optimization exemption,
+   Shizuku permission. Keep Telegram notifications ON for the bot chat and
+   never leave that chat open on the phone.
+4. Test: send the bot `network-reset` from the configured chat; the phone’s
+   mobile data should cycle ~1s and the laptop’s public IP should change
+   within ~10s. The reset engine exits 0 only when IPv4 (and IPv6 /64 when
+   present) actually changed.
+
+Phone reboot caveat: Shizuku stops on reboot — reopen Shizuku once after a
+reboot (the watchdog keeps it alive while running, it cannot survive power-off).
+
+## Phone IP-reset (MacroDroid + Shizuku) — required for automatic 429 recovery
+
+How it works on the reference phone (verified live, Xiaomi/Android 16):
+the relay’s reset engine sends a Telegram message whose text is **exactly**
+`network-reset` → MacroDroid’s notification trigger matches that exact text →
+MacroDroid runs a Shizuku-backed shell script → `svc data disable; sleep 1;
+svc data enable` cycles the cellular PDN → the phone hotspot hands the laptop
+a new public IPv4 **and** IPv6 /64 → the engine verifies both changed.
+
+The exact text matters: `network-reset 02:31` does **not** fire the macro.
+`telegram-alert.json` therefore uses `message: "network-reset"` with
+`appendTimestamp: false`. The Telegram chat must post a real notification
+(not muted, not DND, chat not open) or MacroDroid never sees it.
+
+Phone files (shipped in `contrib/windows/phone/`, pushed by the installer):
+
+| File on phone | Purpose |
+|---|---|
+| `/data/local/tmp/rish_shizuku.dex` | Shizuku shell loader (rish) |
+| `/data/local/tmp/opencode-reset.sh` | `RISH_APPLICATION_ID=com.arlosoft.macrodroid`, runs the `svc data` cycle via Shizuku app_process |
+| `/data/local/tmp/shizuku-watchdog.sh` | restarts `shizuku_server` every 30s if it dies |
+
+Macro to create in MacroDroid (one-time, ~2 minutes):
+
+1. Install **Shizuku** and **MacroDroid** (and Telegram). Start Shizuku
+   (Wireless debugging / USB), grant MacroDroid Shizuku permission.
+2. MacroDroid → Add macro:
+   - **Trigger:** Notification received → Application: Telegram →
+     Text contains/content is exactly `network-reset`.
+   - **Action:** Shell script (Shizuku) → run
+     `sh /data/local/tmp/opencode-reset.sh`.
+3. Allow MacroDroid: notification access, battery-optimization exemption,
+   Shizuku permission. Keep Telegram notifications ON for the bot chat and
+   never leave that chat open on the phone.
+4. Test: send the bot `network-reset` from the configured chat; the phone’s
+   mobile data should cycle ~1s and the laptop’s public IP should change
+   within ~10s. The reset engine exits 0 only when IPv4 (and IPv6 /64 when
+   present) actually changed.
+
+Phone reboot caveat: Shizuku stops on reboot — reopen Shizuku once after a
+reboot (the watchdog keeps it alive while running, it cannot survive power-off).

@@ -297,7 +297,26 @@ if ($TelegramToken) {
   $tgPath = Join-Path $OcDir "telegram-alert.json"
   Backup-Once $tgPath
   Write-Utf8NoBom $tgPath (($tg | ConvertTo-Json -Depth 6) + "`n")
-  Write-Host "Telegram alert configured (phone must react to the 'network-reset' message)"
+  Write-Host "Telegram alert configured"
+
+  # Phone reset files (pushed over ADB when a phone is attached). The actual
+  # trigger still needs the MacroDroid macro from the quick-start doc:
+  #   Notification received (Telegram, text exactly "network-reset")
+  #     -> Shell script: /data/local/tmp/opencode-reset.sh   (via Shizuku)
+  $phoneDir = Join-Path $Repo "contrib\windows\phone"
+  $adbCmd = Get-Command adb -ErrorAction SilentlyContinue
+  if ($adbCmd -and (Test-Path $phoneDir)) {
+    $serial = (& adb devices | Select-String "device$" | ForEach-Object { ($_ -split "\s+")[0] } | Select-Object -First 1)
+    if ($serial) {
+      & adb -s $serial push (Join-Path $phoneDir "rish_shizuku.dex") /data/local/tmp/rish_shizuku.dex | Out-Null
+      & adb -s $serial push (Join-Path $phoneDir "opencode-reset.sh") /data/local/tmp/opencode-reset.sh | Out-Null
+      & adb -s $serial push (Join-Path $phoneDir "shizuku-watchdog.sh") /data/local/tmp/shizuku-watchdog.sh | Out-Null
+      & adb -s $serial shell "chmod 755 /data/local/tmp/opencode-reset.sh /data/local/tmp/shizuku-watchdog.sh" | Out-Null
+      Write-Host "phone reset files pushed to $serial (MacroDroid macro still required - see quick-start)"
+    } else {
+      Write-Host "No phone over ADB; phone reset files skipped (push later with adb, see quick-start)."
+    }
+  }
 } else {
   Write-Host "Telegram skipped. Free-limit alerts will appear in the relay log only."
 }
