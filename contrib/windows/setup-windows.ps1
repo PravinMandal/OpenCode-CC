@@ -23,7 +23,10 @@ param(
   [string]$LocalBaseUrl,
   [string]$LocalToken,
   [string]$LocalModelId = "lfm3-omni-2b",
-  [switch]$SkipScheduledTask
+  [switch]$SkipScheduledTask,
+  [switch]$SkipTelegram,
+  [switch]$SkipLocal,
+  [switch]$VerifyOnly
 )
 $ErrorActionPreference = "Stop"
 
@@ -104,7 +107,8 @@ Write-Host "Using $($ZenKeys.Count) Zen key(s)."
 
 if (-not $TelegramToken) { $TelegramToken = $env:TELEGRAM_BOT_TOKEN }
 if (-not $TelegramChatId) { $TelegramChatId = $env:TELEGRAM_CHAT_ID }
-if (-not $TelegramToken) {
+if ($SkipTelegram) { $TelegramToken = $null; $TelegramChatId = $null }
+if (-not $TelegramToken -and -not $SkipTelegram) {
   $TelegramToken = (Read-Secret "Telegram bot token (blank to skip phone alerts)").Trim()
 }
 if ($TelegramToken -and -not $TelegramChatId) {
@@ -120,7 +124,8 @@ if ($TelegramToken -and -not $TelegramChatId) {
 
 if (-not $LocalBaseUrl) { $LocalBaseUrl = $env:CLAUDE_OC_LOCAL_BASE }
 if (-not $LocalToken) { $LocalToken = $env:CLAUDE_OC_LOCAL_TOKEN }
-if (-not $LocalBaseUrl) {
+if ($SkipLocal) { $LocalBaseUrl = $null; $LocalToken = $null }
+if (-not $LocalBaseUrl -and -not $SkipLocal) {
   $LocalBaseUrl = (Read-Host "Local router base URL, e.g. http://127.0.0.1:8788 (VansRouter/OmniRouter/CPA), blank to skip local model").Trim()
 }
 if ($LocalBaseUrl -and -not $LocalToken) {
@@ -351,9 +356,30 @@ if (Test-Path $t3Path) {
 }
 
 Write-Host ""
+if ($VerifyOnly) {
+  Write-Host "Verify-only mode: checking Claude models through the relay (no files were changed in this run beyond any earlier install)."
+  $claudeCmd = Get-Command claude -ErrorAction SilentlyContinue
+  if (-not $claudeCmd) { Write-Warning "claude CLI not on PATH; skipping model checks." }
+  else {
+    $tests = @(
+      @{ Model = "oc/deepseek-v4.1-flash-free"; Expect = "DS-OK" },
+      @{ Model = "oc/muse-ember-1.1-free"; Expect = "MUSE-OK" }
+    )
+    if ($LocalBaseUrl) { $tests += @{ Model = "local/$LocalModelId"; Expect = "LOCAL-OK" } }
+    foreach ($t in $tests) {
+      Write-Host "--- $($t.Model)"
+      $out = & claude --model $t.Model -p "Reply with exactly $($t.Expect)" 2>&1 | Out-String
+      Write-Host $out.Trim()
+      if ($out -notmatch [regex]::Escape($t.Expect)) { Write-Warning "Expected $($t.Expect) not found for $($t.Model)" }
+    }
+  }
+}
+
 Write-Host "DONE. Verify:"
 Write-Host "  claude --model oc/deepseek-v4.1-flash-free -p `"Reply with exactly DS-OK`""
 Write-Host "  claude --model oc/muse-ember-1.1-free -p `"Reply with exactly MUSE-OK`""
 if ($LocalBaseUrl) {
   Write-Host "  claude --model local/$LocalModelId -p `"Reply with exactly LOCAL-OK`""
 }
+Write-Host "Reboot test (optional): restart Windows, then run:"
+Write-Host "  powershell -NoProfile -ExecutionPolicy Bypass -File .\contrib\windows\setup-windows.ps1 -SkipLocal -SkipTelegram -VerifyOnly"

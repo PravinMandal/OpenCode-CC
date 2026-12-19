@@ -5,9 +5,10 @@ agent collects exactly two things from you, then everything else is automatic:
 
 1. Your OpenCode Zen API key(s) — **any number** (1, 2, 3, 5…).
 2. Your Telegram bot token + chat id (optional; enables the phone IP-reset).
-3. Optionally, your local router's base URL/token/model id — only if you want
-   the local `local/<model>` entry. VansRouter, OmniRouter and CLI Proxy API
-   all work the same way here.
+
+That is all. The two free Zen models need nothing else. A local router
+(VansRouter / OmniRouter / CLI Proxy API) is only wired if you volunteer its
+base URL/token/model id unprompted — the agent must never ask for them.
 
 No Go build and no OpenCode install are required when the prebuilt binaries
 ship in the repo root. Bun + Node are the only hard prerequisites.
@@ -35,37 +36,51 @@ Every edited file is backed up first as `<file>.bak-YYYYMMDD-HHMMSS`.
 ```
 You are setting up this Windows machine with the OpenCode-CC stack from this
 repo: Claude Code / T3 Code -> local relay (127.0.0.1:8787) -> OpenCode Zen
-free models (oc/deepseek-v4.1-flash-free, oc/muse-ember-1.1-free) plus one
-optional local model through my local router.
+free models (oc/deepseek-v4.1-flash-free, oc/muse-ember-1.1-free).
 
 FIRST: read docs/setup/WINDOWS-QUICKSTART.md in this repo completely.
 Then read docs/setup/WINDOWS.md for the failure-recovery section.
 
 ASK ME FOR, AND ONLY FOR:
   1. My OpenCode Zen API key(s) — any number, 1 is enough. Keys look like oc_sk_...
-  2. My Telegram bot token and chat id (optional — skip if I say so).
-  3. My local router base URL, token and model id (optional — skip if I say so).
-Do not guess these. If I don't answer, stop and ask again.
+  2. My Telegram bot token and chat id (optional — if I say I don't have them,
+     skip Telegram entirely; never prompt for anything else).
+Do not guess these. If I don't answer, stop and ask again. Never ask me for a
+local-router URL/token/model — if I volunteer one, wire it via
+CLAUDE_OC_LOCAL_BASE / CLAUDE_OC_LOCAL_TOKEN / -LocalModelId; otherwise pass
+-SkipLocal. Same for Telegram: if I decline, pass -SkipTelegram.
 
-THEN RUN, in PowerShell from the repo root:
-  $env:OPENCODE_CC_KEYS = "<my keys, comma separated>"
-  $env:TELEGRAM_BOT_TOKEN = "<token>"       # only if given
-  $env:TELEGRAM_CHAT_ID = "<chat id>"       # only if given
-  $env:CLAUDE_OC_LOCAL_BASE = "<base url>"  # only if given
-  $env:CLAUDE_OC_LOCAL_TOKEN = "<token>"    # only if given
-  powershell -NoProfile -ExecutionPolicy Bypass -File .\contrib\windows\setup-windows.ps1
+CHECKPOINTS (work in order; report pass/fail with one line of evidence each):
 
-Prerequisites bun + node must be on PATH first (winget install Oven-sh.Bun
-OpenJS.NodeJS if missing). Do NOT install Go unless the repo root has no
-opencode-cc.exe/claude-oc.exe, and do NOT install opencode-ai from npm — the
-npm line is v1 and breaks the free tier. The identity captures in
-contrib/windows/identity/ are public (no keys inside) and are installed by
-the script; no OpenCode CLI is needed.
+1. Prerequisites — bun --version and node --version must succeed. If missing:
+     winget install --id Oven-sh.Bun -e; winget install --id OpenJS.NodeJS.LTS -e
+   then re-open PowerShell and re-check. Report both versions.
 
-VERIFY (report pass/fail with the exact reply or HTTP status):
-  claude --model oc/deepseek-v4.1-flash-free -p "Reply with exactly DS-OK"
-  claude --model oc/muse-ember-1.1-free -p "Reply with exactly MUSE-OK"
-  claude --model local/<my-local-model> -p "Reply with exactly LOCAL-OK"   # if local was configured
+2. Install — from the repo root, PowerShell:
+     $env:OPENCODE_CC_KEYS = "<my keys, comma separated>"
+     $env:TELEGRAM_BOT_TOKEN = "<token>"       # only if given
+     $env:TELEGRAM_CHAT_ID = "<chat id>"       # only if given
+     powershell -NoProfile -ExecutionPolicy Bypass -File .\contrib\windows\setup-windows.ps1 -SkipLocal
+   Add -SkipTelegram when I declined Telegram; add the CLAUDE_OC_LOCAL_* env
+   vars and drop -SkipLocal only when I volunteered local values.
+   Expected tail of output: "relay healthy", "relay client key ready",
+   "Claude settings merged". Do NOT install Go unless the repo root has no
+   opencode-cc.exe/claude-oc.exe, and do NOT install opencode-ai from npm —
+   the npm line is v1 and breaks the free tier. The identity captures in
+   contrib/windows/identity/ are public (no keys inside) and are installed by
+   the script; no OpenCode CLI is needed.
+
+3. Models — verify through Claude itself, report the exact reply:
+     claude --model oc/deepseek-v4.1-flash-free -p "Reply with exactly DS-OK"    -> DS-OK
+     claude --model oc/muse-ember-1.1-free -p "Reply with exactly MUSE-OK"       -> MUSE-OK
+     claude --model local/<volunteered-model> -p "Reply with exactly LOCAL-OK"   # only if volunteered
+
+4. Reboot survival — the installer registered a logon scheduled task
+   "opencode-cc". Tell me to reboot, then verify without starting anything
+   by hand:
+     Invoke-WebRequest http://127.0.0.1:8787/healthz   -> 200
+     powershell -File .\contrib\windows\setup-windows.ps1 -SkipLocal -VerifyOnly
+   (add -SkipTelegram if Telegram was declined). Expected: DS-OK + MUSE-OK.
 
 NON-NEGOTIABLES:
   - Never commit, upload, print, or paste my keys/tokens anywhere. Before
@@ -77,6 +92,10 @@ NON-NEGOTIABLES:
   - A 429 FreeUsageLimitError is transient: retry, do not abandon the task.
   - Two repair attempts per failure, then stop and report the exact output.
 ```
+
+If the agent environment cannot run PowerShell interactively, run the
+installer non-interactively with the env vars above and `-SkipLocal`
+(plus `-SkipTelegram` when declined) — no prompt will appear.
 
 ## After setup
 
