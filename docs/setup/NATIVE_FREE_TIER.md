@@ -517,6 +517,62 @@ model's real value (Muse 1,048,576, Nemotron 262,144, DeepSeek 200,000).
 `CLAUDE_CODE_MAX_CONTEXT_TOKENS` is still ignored for a model ID Claude Code
 resolves to a known model, which is why the `behavesAs` mapping has to be right.
 
+### Muse Ember in plain `opencode`
+
+The `opencode` CLI's own picker is not the relay's list. Measured 2026-12-19 on
+OpenCode v2.5.1:
+
+- Its compiled catalogue has no `muse-ember-1.1-free`; the build's free
+  chat-completions set is five models, and the model is Responses-API-only.
+  The refreshed `models-dev:v7:catalog` row in
+  `~/.local/share/opencode/opencode.db` and the stale
+  `~/.cache/opencode/models.json` file do contain the model, but the builtin
+  `opencode` provider does not expose it. Adding it under
+  `provider.opencode.models` (deprecated) or `providers.opencode.models` is
+  ignored for availability.
+- The credential `opencode auth login` stores in the DB `credential` table
+  (integration `opencode`, label "OpenCode Console") is an `oc_sk_` key with a
+  narrow entitlement: `/inference/v1/models` returns 37 models and no
+  `muse-ember-1.1-free`. The five pooled keys in
+  `~/.config/opencode-cc/env` return 98–135 models each and include it.
+
+A custom provider in `~/.config/opencode/opencode.json` using the same
+Responses package as the catalogue works, direct to Zen with no relay:
+
+```json
+"providers": {
+  "zen": {
+    "name": "OpenCode Zen (entitled key)",
+    "package": "@opencode/ai/providers/openai/responses",
+    "settings": {
+      "baseURL": "https://opencode.ai/inference/openai/v1",
+      "apiKey": "<one of OPENCODE_CC_KEY_1..5>"
+    },
+    "models": {
+      "muse-ember-1.1-free": {
+        "modelID": "muse-ember-1.1-free",
+        "type": "chat",
+        "name": "Muse Ember 1.1 Free",
+        "family": "muse-ember-free",
+        "package": "@opencode/ai/providers/openai/responses",
+        "capabilities": {"tools": true, "input": ["text", "image", "video", "pdf"], "output": ["text"], "temperature": true},
+        "cost": [{"input": 0, "output": 0, "cache": {"read": 0, "write": 0}}],
+        "limit": {"context": 1048576, "output": 270000}
+      }
+    }
+  }
+}
+```
+
+The model runs without `variants`; copy the `variants` array from the refreshed
+cache entry if effort selection is wanted. `opencode models` then lists
+`zen/muse-ember-1.1-free`, and both `opencode run --model
+zen/muse-ember-1.1-free` and `--standalone` reply. Keep `opencode.json` at
+mode 600 since it now holds a live key. The builtin
+`opencode/deepseek-v4.1-flash-free` continues to work through the stored
+Console credential, and switching `OPENCODE_API_KEY` to a pooled key adds the
+`opencode-go/*` models.
+
 ## Known limits
 
 - The sidecar needs a recent `opencode` on `PATH` to recap its identity when
