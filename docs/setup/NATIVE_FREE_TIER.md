@@ -117,18 +117,57 @@ remaining token budget. Long agent runs accumulate tool output faster than
 anything else, and a 100k+ token prompt can be rejected even when the model's
 native context window is larger.
 
-The sidecar prunes **at request time** in `transport.mjs`:
+The sidecar prunes **at request time** in `transport.mjs`. Budgets scale with
+the model's catalogue context window, which the Go transport passes to the
+sidecar as `x-oc-model-context` on every free-lane request:
 
-- the newest 8 tool results stay verbatim;
+- context >= 500k: newest 24 tool results verbatim, up to 256k chars kept;
+- context >= 120k: newest 16, up to 128k chars kept;
+- smaller/unknown: newest 8 (or `BRIDGE_PRUNE_KEEP_RESULTS`), up to 64k chars;
 - older results are replaced with the first 600 characters plus a marker;
-- if the newest 8 still exceed 64k characters, only the newest 3 stay verbatim;
+- if the kept results still exceed the char budget, the oldest kept ones are
+  trimmed until the rest fits (never below three);
+- the same budgets apply to the Responses lane's `function_call_output`
+  items, and the conversation-gate rebuild scales too (80 messages / 192k
+  chars at >= 500k context, otherwise 40 / 96k). The Responses rebuild
+  operates on `input` items; before this it only understood chat `messages`
+  and silently no-oped for that lane.
 - the client's stored conversation is untouched, and the model can re-run a
   tool when it needs the full output.
 
-This keeps the full native window available instead of advertising a smaller
-one. Kill switch: `BRIDGE_PRUNE_TOOL_RESULTS=0`. Tuning:
-`BRIDGE_PRUNE_KEEP_RESULTS`, `BRIDGE_PRUNE_PREVIEW_CHARS`. Pruning is logged as
-`context_pruned` with the result count and characters removed.
+A single fixed budget (8 results / 64k for every model) was a silent nerf for
+large-window models: a 1M-context model lost its earlier tool outputs exactly
+like a 32k local model. Kill switch: `BRIDGE_PRUNE_TOOL_RESULTS=0`. Tuning:
+`BRIDGE_PRUNE_KEEP_RESULTS`, `BRIDGE_PRUNE_KEEP_CHARS`,
+`BRIDGE_PRUNE_PREVIEW_CHARS`. Pruning is logged as `context_pruned` with the
+result count and characters removed (and `lane: "responses"` for that lane).
+
+### Streaming visibility and key stickiness (2026-12-19)
+
+Measured end-to-end (raw `:8787`, CPA `:8317`, and `claude-t3`) after a
+"T3 shows zero deltas for Muse" report:
+
+- The Responses lane at Zen delivers its SSE in one burst when generation
+  completes (no per-token drip, reasoning summary empty, only
+  `encrypted_content`). Identity-encoded requests do not change this; it is
+  upstream behaviour, not proxy buffering — direct `:8787` and CPA timings
+  match. First-token latency for these models *is* generation time.
+- What the proxy controls now: reasoning deltas, when a model provides
+  them, are forwarded to Anthropic clients as `thinking` blocks (with the
+  item's `encrypted_content` as the signature) instead of being dropped; a
+  summary present only at `output_item.done` is synthesized into one block.
+  A 5s Anthropic `ping` keepalive covers quiet phases after upstream
+  headers arrive, so harness idle timers do not fire mid-reasoning.
+- Pooled-key selection now has a stable fallback hint
+  (`conversation:<hash>` over system prefix + tool names + first user text)
+  for clients/proxies that strip metadata/cache-control. Previously such
+  requests round-robined to a different pooled account on every step,
+  losing provider prompt cache and churning per-credential leases.
+- Upstream request-start pacing is per credential, not one global queue
+  serializing every conversation and key behind each other.
+- `BRIDGE_MAX_TOOLS` in the shipped Linux env was `13`, below the canonical
+  tool set size, silently truncating runnable tools in canonical order.
+  The cap is a safety bound: keep it above the canonical set size (32).
 
 ## Free-model detection
 
@@ -316,7 +355,8 @@ All knobs are optional environment variables read by the sidecar:
 | Variable | Default | Purpose |
 |---|---|---|
 | `BRIDGE_CLIENT_TOOL_EXTRAS` | unset | `1` = append client tools (not recommended; the free tier rejects the shape) |
-| `BRIDGE_MAX_TOOLS` | `19` | total tool cap only when extras are enabled |
+| `BRIDGE_MAX_TOOLS` | `19` | tool-surface safety cap; keep it **above** the canonical set size (shipped env: `32`) so it never truncates runnable tools |
+| `BRIDGE_PRUNE_KEEP_CHARS` | unset | pins the tool-result pruning char budget (otherwise scaled by catalogue context) |
 | `BRIDGE_CLIENT_TOOL_PRIORITY` | `ToolSearch,DeferredToolPlaceholder,ReportFindings,ScheduleWakeup,Workflow,ListAgents` | extras preference order |
 | `BRIDGE_MAX_TOOL_CHARS` | `38000` | hard character cap for the tool surface |
 | `BRIDGE_MIN_START_GAP_MS` | `400` | spacing between request starts |

@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,9 @@ import (
 
 // TestRoundRobinUpstreamsAcrossRequests verifies that requests without a
 // prompt-cache sticky key still cycle through the configured upstream pool.
+// Distinct first prompts are distinct conversations; the fingerprint hint
+// sticks one conversation to one upstream (prompt-cache and lease locality),
+// so identical repeats must NOT rotate — that per-step rotation was the bug.
 func TestRoundRobinUpstreamsAcrossRequests(t *testing.T) {
 	// Two mock upstreams that record which key hit them.
 	var mu sync.Mutex
@@ -50,13 +54,12 @@ func TestRoundRobinUpstreamsAcrossRequests(t *testing.T) {
 	cfg.ModelMappings = []config.ModelMapping{{Match: "*", Target: "glm-5.1"}}
 	srv, _ := newTestServerWithCfg(t, cfg)
 
-	body, _ := json.Marshal(map[string]any{
-		"model": "claude-x", "max_tokens": 8,
-		"messages": []map[string]any{{"role": "user", "content": "hi"}},
-	})
-
-	// Fire 6 requests; expect alternating A/B by key.
+	// Fire 6 requests from 6 different conversations; expect pool cycling.
 	for i := 0; i < 6; i++ {
+		body, _ := json.Marshal(map[string]any{
+			"model": "claude-x", "max_tokens": 8,
+			"messages": []map[string]any{{"role": "user", "content": fmt.Sprintf("hi-%d", i)}},
+		})
 		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(string(body)))
 		rr := httptest.NewRecorder()
 		srv.Proxy()(rr, req)
@@ -67,8 +70,10 @@ func TestRoundRobinUpstreamsAcrossRequests(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(hitsA) != 3 || len(hitsB) != 3 {
-		t.Fatalf("expected 3 hits each, got A=%d B=%d", len(hitsA), len(hitsB))
+	// Hash stickiness spreads distinct conversations across the pool but
+	// does not guarantee an exact split for a small sample.
+	if len(hitsA) == 0 || len(hitsB) == 0 || len(hitsA)+len(hitsB) != 6 {
+		t.Fatalf("expected both upstreams hit (6 total), got A=%d B=%d", len(hitsA), len(hitsB))
 	}
 	// Every A hit must carry key-A, every B hit key-B.
 	for _, h := range hitsA {

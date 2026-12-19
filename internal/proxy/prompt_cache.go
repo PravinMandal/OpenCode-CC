@@ -47,7 +47,72 @@ func AnthropicPromptCacheHint(in *AnthropicRequest) string {
 	if hint := anthropicPromptCacheHint(in); hint != "" {
 		return hint
 	}
-	return anthropicCacheControlPromptCacheHint(in)
+	if hint := anthropicCacheControlPromptCacheHint(in); hint != "" {
+		return hint
+	}
+	// Fallback fingerprint for clients/proxies that strip metadata and
+	// cache_control (e.g. a protocol-translating gateway in front of us).
+	// Without a stable hint, pooled-key selection round-robins per step:
+	// every step lands on a different account, losing provider prompt
+	// cache and churning per-credential session leases. The fingerprint
+	// uses only parts that are stable as the conversation grows: system
+	// prefix, tool names, and the first real user text.
+	return anthropicConversationFingerprintHint(in)
+}
+
+func anthropicConversationFingerprintHint(in *AnthropicRequest) string {
+	if in == nil {
+		return ""
+	}
+	h := sha256.New()
+	wrote := false
+	writePrefix := func(label, text string) {
+		if text == "" {
+			return
+		}
+		if len(text) > 8192 {
+			text = text[:8192]
+		}
+		h.Write([]byte(label))
+		h.Write([]byte(text))
+		h.Write([]byte{0})
+		wrote = true
+	}
+	sysText := ""
+	for _, b := range in.System.Blocks {
+		if b.Type == "text" {
+			sysText += b.Text
+		}
+	}
+	writePrefix("system:", sysText)
+	for _, tool := range in.Tools {
+		if tool.Name != "" {
+			h.Write([]byte("tool:" + tool.Name + ";"))
+			wrote = true
+		}
+	}
+	for _, msg := range in.Messages {
+		if msg.Role != "user" {
+			continue
+		}
+		text := msg.Content.Text
+		if text == "" {
+			for _, b := range msg.Content.Blocks {
+				if b.Type == "text" {
+					text += b.Text
+				}
+			}
+		}
+		if text != "" {
+			writePrefix("first-user:", text)
+			break
+		}
+	}
+	if !wrote {
+		return ""
+	}
+	sum := h.Sum(nil)
+	return "conversation:" + hex.EncodeToString(sum[:])[:20]
 }
 
 // ApplyRawOpenAIPromptCache normalizes a raw OpenAI-compatible request object

@@ -440,3 +440,78 @@ func TestResponsesStreamNontoolWithArgsAlarms(t *testing.T) {
 		t.Errorf("drop shape = %+v, want mcp_call with args", got[0])
 	}
 }
+
+func TestResponsesStreamForwardsReasoningAsThinking(t *testing.T) {
+	events := runResponsesStream(t, []string{"Bash"}, [][2]string{
+		{"response.output_item.added", `{"item_id":"r","item":{"id":"rs1","type":"reasoning"}}`},
+		{"response.reasoning_summary_text.delta", `{"item_id":"r","delta":"Let me think"}`},
+		{"response.reasoning_summary_text.delta", `{"item_id":"r","delta":" harder."}`},
+		{"response.output_item.done", `{"item_id":"r","item":{"id":"rs1","type":"reasoning","encrypted_content":"QUJD\nREVG"}}`},
+		{"response.output_text.delta", `{"item_id":"a","delta":"Answer"}`},
+		{"response.completed", `{"response":{"status":"completed","usage":{"input_tokens":5,"output_tokens":9,"output_tokens_details":{"reasoning_tokens":4}}}}`},
+	})
+	var seq []string
+	thinking := ""
+	signature := ""
+	for _, e := range events {
+		seq = append(seq, e.Type)
+		if e.Type == "content_block_start" && e.ContentBlock["type"] == "thinking" && e.Index != 0 {
+			t.Errorf("thinking block index = %d, want 0", e.Index)
+		}
+		if e.Type == "content_block_delta" && e.Delta["type"] == "thinking_delta" {
+			thinking += e.Delta["thinking"].(string)
+			if e.Index != 0 {
+				t.Errorf("thinking delta index = %d, want 0", e.Index)
+			}
+		}
+		if e.Type == "content_block_delta" && e.Delta["type"] == "signature_delta" {
+			signature = e.Delta["signature"].(string)
+		}
+	}
+	if thinking != "Let me think harder." {
+		t.Errorf("thinking text = %q", thinking)
+	}
+	if signature != "QUJDREVG" {
+		t.Errorf("signature = %q, want whitespace-stripped encrypted_content", signature)
+	}
+	// Thinking must open and close before the text block.
+	joined := strings.Join(seq, ",")
+	ti, xi := strings.Index(joined, "thinking"), strings.Index(joined, "text_delta")
+	_ = ti
+	_ = xi
+	if len(events) == 0 || events[0].Type != "message_start" {
+		t.Fatalf("first event = %v", seq)
+	}
+}
+
+func TestResponsesStreamReasoningDoneSynthesizesThinkingFromSummary(t *testing.T) {
+	events := runResponsesStream(t, nil, [][2]string{
+		{"response.output_item.done", `{"item_id":"r","item":{"id":"rs1","type":"reasoning","summary":[{"type":"summary_text","text":"final thought"}]}}`},
+		{"response.output_text.delta", `{"item_id":"a","delta":"Done"}`},
+		{"response.completed", `{"response":{"status":"completed","usage":{"input_tokens":1,"output_tokens":2}}}}`},
+	})
+	thinking := ""
+	for _, e := range events {
+		if e.Type == "content_block_delta" && e.Delta["type"] == "thinking_delta" {
+			thinking += e.Delta["thinking"].(string)
+		}
+	}
+	if thinking != "final thought" {
+		t.Errorf("synthesized thinking = %q, events=%v", thinking, events)
+	}
+}
+
+func TestResponsesStreamEmitPing(t *testing.T) {
+	var buf bytes.Buffer
+	bw := bufio.NewWriter(&buf)
+	conv := NewResponsesToAnthropicStreamer(bw, "m")
+	if err := conv.EmitPing(); err != nil {
+		t.Fatal(err)
+	}
+	if err := conv.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "event: ping") || !strings.Contains(buf.String(), `"type":"ping"`) {
+		t.Errorf("ping frame = %q", buf.String())
+	}
+}

@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 type pendingResponsesTool struct {
@@ -69,6 +70,21 @@ type droppedCall struct {
 type ResponsesToAnthropicStreamer struct {
 	w     *bufio.Writer
 	model string
+	// mu serializes writes so the relay's ping keepalive goroutine can emit
+	// between upstream frames without interleaving SSE bytes.
+	mu sync.Mutex
+
+	// thinking block forwarded from Responses reasoning items, so a client
+	// sees live reasoning instead of a silent stall while the model thinks.
+	// Opened lazily on the first reasoning delta (or at item done when the
+	// summary text is available there) — never on output_item.added alone,
+	// which would create empty thinking blocks with no text or signature.
+	thinkingOpen       bool
+	thinkingIndex      int
+	thinkingItemID     string
+	thinkingText       bool
+	thinkingSig        string
+	pendingThinkingSig string
 
 	allowed      map[string]struct{} // nil = allow all tool names
 	allowedNames []string
@@ -216,6 +232,21 @@ func (c *ResponsesToAnthropicStreamer) HandleEvent(event string, data []byte) er
 	}
 	c.frameTypes[typ]++
 	switch typ {
+	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
+		// Visible reasoning activity: forward as Anthropic thinking deltas
+		// so the client renders progress instead of staring at a silent
+		// connection for the whole reasoning phase.
+		if payload.Delta == "" {
+			return nil
+		}
+		if err := c.ensureThinkingBlock(payload.ItemID); err != nil {
+			return err
+		}
+		c.thinkingText = true
+		return c.writeEvent("content_block_delta", streamContentBlockDelta{
+			Type: "content_block_delta", Index: c.thinkingIndex,
+			Delta: streamDelta{Type: "thinking_delta", Thinking: payload.Delta},
+		})
 	case "response.output_text.delta":
 		if err := c.ensureTextBlock(); err != nil {
 			return err
@@ -300,6 +331,13 @@ func (c *ResponsesToAnthropicStreamer) HandleEvent(event string, data []byte) er
 		}
 		return nil
 	case "response.function_call_arguments.done", "response.output_item.done":
+		if payload.Item != nil && payload.Item.Type == "reasoning" {
+			itemID := payload.ItemID
+			if itemID == "" {
+				itemID = payload.Item.ID
+			}
+			return c.handleReasoningDone(itemID, *payload.Item)
+		}
 		// Always track the item (even when the frame carries no usable
 		// fields): a done for an unknown item is itself suspicious and must
 		// be recorded at flush, never silently ignored.
@@ -418,6 +456,9 @@ func (c *ResponsesToAnthropicStreamer) ensureTextBlock() error {
 	if c.textOpen {
 		return nil
 	}
+	if err := c.closeThinkingBlock(); err != nil {
+		return err
+	}
 	if err := c.closeTextBlock(); err != nil {
 		return err
 	}
@@ -446,6 +487,107 @@ func (c *ResponsesToAnthropicStreamer) closeTextBlock() error {
 	return c.writeEvent("content_block_stop", streamContentBlockStop{
 		Type: "content_block_stop", Index: c.nextIndex - 1,
 	})
+}
+
+// ensureThinkingBlock opens the (single) thinking block for a reasoning
+// item. Only called once visible reasoning text exists, so the block is
+// never empty.
+func (c *ResponsesToAnthropicStreamer) ensureThinkingBlock(itemID string) error {
+	if c.thinkingOpen {
+		return nil
+	}
+	if err := c.ensureMsgStarted(); err != nil {
+		return err
+	}
+	if err := c.closeTextBlock(); err != nil {
+		return err
+	}
+	idx := c.nextIndex
+	c.nextIndex++
+	empty := ""
+	if err := c.writeEvent("content_block_start", streamContentBlockStart{
+		Type:  "content_block_start",
+		Index: idx,
+		ContentBlock: streamContentRef{
+			Type: "thinking", Thinking: &empty,
+		},
+	}); err != nil {
+		return err
+	}
+	c.thinkingOpen = true
+	c.thinkingIndex = idx
+	c.thinkingItemID = itemID
+	c.thinkingText = false
+	c.thinkingSig = c.pendingThinkingSig
+	c.pendingThinkingSig = ""
+	return nil
+}
+
+func sanitizeThinkingSignature(v string) string {
+	v = strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\r' || r == '\t' || r == ' ' {
+			return -1
+		}
+		return r
+	}, v)
+	if len(v) > 65536 {
+		v = v[:65536]
+	}
+	return v
+}
+
+func (c *ResponsesToAnthropicStreamer) closeThinkingBlock() error {
+	if !c.thinkingOpen {
+		return nil
+	}
+	c.thinkingOpen = false
+	idx := c.thinkingIndex
+	sig := sanitizeThinkingSignature(c.thinkingSig)
+	c.thinkingSig = ""
+	c.thinkingText = false
+	c.thinkingItemID = ""
+	if sig != "" {
+		if err := c.writeEvent("content_block_delta", streamContentBlockDelta{
+			Type: "content_block_delta", Index: idx,
+			Delta: streamDelta{Type: "signature_delta", Signature: sig},
+		}); err != nil {
+			return err
+		}
+	}
+	return c.writeEvent("content_block_stop", streamContentBlockStop{
+		Type: "content_block_stop", Index: idx,
+	})
+}
+
+// handleReasoningDone closes a reasoning item: synthesizes a thinking block
+// from summary/content text when no deltas streamed it, carries the item's
+// encrypted_content as the block signature, and stops the block.
+func (c *ResponsesToAnthropicStreamer) handleReasoningDone(itemID string, item responsesStreamItem) error {
+	text := ""
+	for _, part := range append(append([]responsesTextPart{}, item.Summary...), item.Content...) {
+		text += part.Text
+	}
+	sig := sanitizeThinkingSignature(item.EncryptedContent)
+	if sig != "" {
+		if c.thinkingOpen {
+			c.thinkingSig = sig
+		} else {
+			c.pendingThinkingSig = sig
+		}
+	}
+	if !c.thinkingOpen && text != "" {
+		if err := c.ensureThinkingBlock(itemID); err != nil {
+			return err
+		}
+		if err := c.writeEvent("content_block_delta", streamContentBlockDelta{
+			Type: "content_block_delta", Index: c.thinkingIndex,
+			Delta: streamDelta{Type: "thinking_delta", Thinking: text},
+		}); err != nil {
+			return err
+		}
+		c.thinkingText = true
+	}
+	return c.closeThinkingBlock()
 }
 
 // flushTool emits a buffered function call whole, unless already emitted or
@@ -542,6 +684,9 @@ func (c *ResponsesToAnthropicStreamer) flushTool(itemID string) error {
 	if err := c.closeTextBlock(); err != nil {
 		return err
 	}
+	if err := c.closeThinkingBlock(); err != nil {
+		return err
+	}
 	callID := p.callID
 	if callID == "" {
 		callID = "call_" + randHex(24)
@@ -600,6 +745,9 @@ func (c *ResponsesToAnthropicStreamer) finalizeWith(reason string) error {
 		})
 	}
 	if err := c.ensureMsgStarted(); err != nil {
+		return err
+	}
+	if err := c.closeThinkingBlock(); err != nil {
 		return err
 	}
 	for _, itemID := range c.order {
@@ -849,7 +997,26 @@ func (c *ResponsesToAnthropicStreamer) Incomplete() bool { return c.incomplete }
 // SetIncomplete restores the incomplete flag (resample guard counterpart).
 func (c *ResponsesToAnthropicStreamer) SetIncomplete(v bool) { c.incomplete = v }
 
+// Flush flushes buffered SSE bytes. Safe for concurrent use with the
+// HandleEvent goroutine (writes are serialized by mu).
+func (c *ResponsesToAnthropicStreamer) Flush() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.w.Flush()
+}
+
+// EmitPing writes an Anthropic SSE ping keepalive. Clients treat it as a
+// no-op liveness signal; it keeps quiet reasoning phases from looking like a
+// stalled connection to harnesses with idle timeouts.
+func (c *ResponsesToAnthropicStreamer) EmitPing() error {
+	return c.writeEvent("ping", struct {
+		Type string `json:"type"`
+	}{Type: "ping"})
+}
+
 func (c *ResponsesToAnthropicStreamer) writeEvent(event string, payload any) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	b, err := jsonMarshal(payload)
 	if err != nil {
 		return err
@@ -887,6 +1054,16 @@ type responsesStreamItem struct {
 	CallID    string `json:"call_id"`
 	Name      string `json:"name"`
 	Arguments string `json:"arguments"`
+	// Reasoning items: encrypted_content becomes the Anthropic thinking
+	// signature, summary/content carry any visible reasoning text.
+	EncryptedContent string              `json:"encrypted_content"`
+	Summary          []responsesTextPart `json:"summary"`
+	Content          []responsesTextPart `json:"content"`
+}
+
+type responsesTextPart struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
 }
 
 type responsesStreamOutcome struct {

@@ -611,16 +611,42 @@ func (s *Server) relayAnthropicResponsesStream(
 	}
 	flusher.Flush()
 
+	// Ping keepalive: reasoning phases (and burst-buffered upstreams) can
+	// go quiet far longer than harness idle timeouts tolerate. Anthropic
+	// ping frames are no-ops for clients; conv writes are serialized by
+	// the streamer's mutex, and the goroutine is joined before Finalize.
+	stopPing := make(chan struct{})
+	pingDone := make(chan struct{})
+	go func() {
+		defer close(pingDone)
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopPing:
+				return
+			case <-ticker.C:
+				if err := conv.EmitPing(); err == nil {
+					if err := conv.Flush(); err == nil {
+						flusher.Flush()
+					}
+				}
+			}
+		}
+	}()
+
 	scanErr := scanAnthropicSSE(reader, func(event string, data []byte) error {
 		if err := conv.HandleEvent(event, data); err != nil {
 			return err
 		}
-		if err := bw.Flush(); err != nil {
+		if err := conv.Flush(); err != nil {
 			return err
 		}
 		flusher.Flush()
 		return nil
 	})
+	close(stopPing)
+	<-pingDone
 	if scanErr != nil && !errors.Is(scanErr, io.EOF) {
 		// Close the message first (response.completed no longer finalizes
 		// mid-scan), then surface the error, preserving the old event

@@ -151,20 +151,45 @@ function toolContentSize(content) {
   try { return JSON.stringify(content ?? "").length; } catch { return 0; }
 }
 
-function pruneOldToolResults(messages) {
+// Shaping budgets scale with the model's catalogue context window (passed
+// by the Go transport as x-oc-model-context). One fixed budget for every
+// model was a silent nerf for large-window models: a 1M-context model lost
+// all but the newest 8 tool results exactly like a 32k local model. Env
+// overrides keep working for operators who pin their own budget.
+function pruneBudgets(ctxTokens) {
+  const ctx = Number(ctxTokens) || 0;
+  const envSet = (name) => process.env[name] !== undefined && process.env[name] !== "";
+  return {
+    keepResults: envSet("BRIDGE_PRUNE_KEEP_RESULTS")
+      ? PRUNE_KEEP_RESULTS
+      : ctx >= 500000 ? 24 : ctx >= 120000 ? 16 : PRUNE_KEEP_RESULTS,
+    keepChars: envSet("BRIDGE_PRUNE_KEEP_CHARS")
+      ? Math.max(4096, Number(process.env.BRIDGE_PRUNE_KEEP_CHARS) || 65536)
+      : ctx >= 500000 ? 262144 : ctx >= 120000 ? 131072 : 65536,
+  };
+}
+
+function pruneOldToolResults(messages, ctxTokens = 0) {
   if (!PRUNE_TOOL_RESULTS || !Array.isArray(messages)) return { pruned: 0, chars: 0 };
   const idx = [];
   for (let i = 0; i < messages.length; i++) {
     if (messages[i]?.role === "tool") idx.push(i);
   }
-  if (idx.length <= PRUNE_KEEP_RESULTS) return { pruned: 0, chars: 0 };
+  const budgets = pruneBudgets(ctxTokens);
+  if (idx.length <= budgets.keepResults) return { pruned: 0, chars: 0 };
 
-  let keep = new Set(idx.slice(-PRUNE_KEEP_RESULTS));
-  // A handful of huge recent results can still exceed the window's remaining
-  // budget. In that case keep the newest three and prune the rest.
-  const keptChars = [...keep].reduce((n, i) => n + toolContentSize(messages[i].content), 0);
-  if (keptChars > 64_000 && idx.length > 3) {
-    keep = new Set(idx.slice(-3));
+  let keep = new Set(idx.slice(-budgets.keepResults));
+  // A handful of huge recent results can still exceed the shaping budget.
+  // Trim the oldest kept results until the rest fits (never below three),
+  // instead of one fixed 64k cliff for every model.
+  {
+    const keptOldestFirst = [...keep].sort((a, b) => a - b);
+    let keptChars = [...keep].reduce((n, i) => n + toolContentSize(messages[i].content), 0);
+    while (keptChars > budgets.keepChars && keptOldestFirst.length > 3) {
+      const i = keptOldestFirst.shift();
+      keep.delete(i);
+      keptChars -= toolContentSize(messages[i].content);
+    }
   }
 
   let pruned = 0;
@@ -972,7 +997,7 @@ function upstreamHeaders(modelName, sessionId, credentialOverride = "") {
   const modelIdent = getModelIdentity(modelName);
   const headers = new Headers({
     ...baseHeaders(modelIdent?.headers),
-    "accept-encoding": "gzip, deflate, br, zstd",
+    "accept-encoding": "identity", // identity: compressed SSE arrives in one burst at completion (no per-token drip); plain framing streams
     "x-opencode-session": sessionId,
     "x-opencode-session-id": sessionId,
     "x-session-affinity": sessionId,
@@ -1124,7 +1149,7 @@ function applyEnv(system, cwd) {
     .replace(/^(\s*Is directory a git repo:\s*).*$/m, (_, prefix) => prefix + repo));
 }
 
-function normalize(raw) {
+function normalize(raw, ctxTokens = 0) {
   const parsed = JSON.parse(raw);
   if (!Array.isArray(parsed.messages) || parsed.messages.length === 0)
     throw new Error("messages must be a non-empty array");
@@ -1316,7 +1341,7 @@ function normalize(raw) {
   // Request-time pruning: keep the shape stable but stop old tool output from
   // consuming the free window's remaining token budget. The client's stored
   // history is unchanged.
-  const pruned = pruneOldToolResults(parsed.messages);
+  const pruned = pruneOldToolResults(parsed.messages, ctxTokens);
   if (pruned.pruned > 0) {
     log({ event: "context_pruned", results: pruned.pruned, chars: pruned.chars, model: parsed.model });
   }
@@ -1425,7 +1450,42 @@ function canonicalPrompt(model, items) {
 // normalizeResponses rewrites a forwarded Responses body into the stock
 // client's shape. It accepts a real Responses body or a Chat Completions body
 // whose model the catalogue routed to this protocol.
-function normalizeResponses(raw) {
+// Responses-lane equivalent of pruneOldToolResults: older
+// function_call_output items (beyond the newest budget) are replaced with a
+// short preview. Without this the Responses lane grew unbounded until the
+// free-tier conversation gate rejected it and the transcript was rebuilt
+// to a small tail — an amnesia cliff instead of a gentle trim.
+function pruneResponsesToolOutputs(items, ctxTokens = 0, budgetsOverride = null) {
+  const budgets = budgetsOverride || pruneBudgets(ctxTokens);
+  const textLen = (v) => typeof v === "string"
+    ? v.length
+    : (() => { try { return JSON.stringify(v ?? "").length; } catch { return 0; } })();
+  const idxs = [];
+  items.forEach((item, i) => { if (item?.type === "function_call_output") idxs.push(i); });
+  if (!idxs.length) return { pruned: 0, chars: 0 };
+  const allowed = new Set(idxs.slice(-budgets.keepResults));
+  const keptOldestFirst = idxs.filter(i => allowed.has(i));
+  let keptChars = keptOldestFirst.reduce((n, i) => n + textLen(items[i].output), 0);
+  while (keptChars > budgets.keepChars && keptOldestFirst.length > 2) {
+    const i = keptOldestFirst.shift();
+    allowed.delete(i);
+    keptChars -= textLen(items[i].output);
+  }
+  let pruned = 0, chars = 0;
+  for (const i of idxs) {
+    if (allowed.has(i)) continue;
+    const original = typeof items[i].output === "string"
+      ? items[i].output
+      : JSON.stringify(items[i].output ?? "");
+    chars += original.length;
+    pruned++;
+    items[i] = { ...items[i], output: original.slice(0, 600) +
+      "\n[Earlier tool result compressed to fit the free-model context window; re-read the source if its full text is needed.]" };
+  }
+  return { pruned, chars };
+}
+
+function normalizeResponses(raw, ctxTokens = 0) {
   const parsed = JSON.parse(raw);
   if (!identity) throw new Error("no opencode identity captured yet");
   const model = parsed.model;
@@ -1504,6 +1564,11 @@ function normalizeResponses(raw) {
   delete parsed.instructions;
   if (!parsed.prompt_cache_key) parsed.prompt_cache_key = newSessionId();
 
+  const prunedR = pruneResponsesToolOutputs(parsed.input, ctxTokens);
+  if (prunedR.pruned > 0) {
+    log({ event: "context_pruned", lane: "responses", results: prunedR.pruned, chars: prunedR.chars, model: parsed.model });
+  }
+
   const shape = {
     protocol: "responses", input: parsed.input.length,
     tools: (parsed.tools || []).length, toolChars: JSON.stringify(parsed.tools || []).length,
@@ -1531,7 +1596,7 @@ async function upstreamResponses(body, inbound, meta, lease) {
   const totalDeadline = Number(meta.started || Date.now()) + HEADER_TIMEOUT + TRANSPORT_RETRY_BUDGET_MS;
 
   for (let attempt = 1; ; attempt++) {
-    await paceStart();
+    await paceStart(credentialFingerprint(false, credentialOverride));
     const attemptBudget = Math.max(1_000, totalDeadline - Date.now());
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), Math.min(HEADER_TIMEOUT, attemptBudget));
@@ -1862,13 +1927,27 @@ async function aggregate(response, meta) {
 // --------------------------------------------------------------- start pacing
 let startGate = Promise.resolve();
 let lastStartAt = 0;
-function paceStart() {
-  const slot = startGate.then(async () => {
-    const wait = lastStartAt + MIN_START_GAP_MS - Date.now();
+const paceGates = new Map();
+const paceLastByKey = new Map();
+// Pacing is per-credential: spaced starts protect one leased identity from
+// looking like a burst, but a single global queue serialized every
+// conversation and every pooled key behind every other request.
+function paceStart(key = "") {
+  const run = async () => {
+    const last = paceLastByKey.get(key) || 0;
+    const wait = last + MIN_START_GAP_MS - Date.now();
     if (wait > 0) await Bun.sleep(wait);
+    paceLastByKey.set(key, Date.now());
     lastStartAt = Date.now();
-  });
-  startGate = slot.catch(() => {});
+  };
+  if (!key) {
+    const slot = startGate.then(run);
+    startGate = slot.catch(() => {});
+    return slot;
+  }
+  const prev = paceGates.get(key) || Promise.resolve();
+  const slot = prev.then(run);
+  paceGates.set(key, slot.catch(() => {}));
   return slot;
 }
 
@@ -2166,13 +2245,45 @@ function conversationKey(meta, parsed, credentialOverride) {
 // rebuildConversation drops the poisoned prefix while preserving a valid
 // tool-call pairing: cut at a user boundary, then drop any leading assistant
 // or tool messages so the request cannot start with an orphaned tool result.
-function rebuildConversation(rawBody) {
+function rebuildConversation(rawBody, ctxTokens = 0) {
   let parsed;
   try { parsed = JSON.parse(rawBody); } catch { return null; }
+  // Budgets scale with the catalogue window like the gentle prune, unless
+  // the operator pinned them via env.
+  const envSet = (name) => process.env[name] !== undefined && process.env[name] !== "";
+  const keepMessages = envSet("BRIDGE_GATE_KEEP_MESSAGES")
+    ? GATE_KEEP_MESSAGES
+    : (Number(ctxTokens) || 0) >= 500000 ? 80 : GATE_KEEP_MESSAGES;
+  const maxChars = envSet("BRIDGE_GATE_REBUILD_MAX_CHARS")
+    ? GATE_REBUILD_MAX_CHARS
+    : (Number(ctxTokens) || 0) >= 500000 ? 196608 : GATE_REBUILD_MAX_CHARS;
+  if (Array.isArray(parsed.input) && !Array.isArray(parsed.messages)) {
+    // Responses shape: the chat rebuild below cannot see `input`, so gate
+    // recovery for this lane used to no-op and re-send the poisoned prefix.
+    const system = parsed.input.filter(m => m?.role === "system" || m?.role === "developer");
+    const rest = parsed.input.filter(m => m?.role !== "system" && m?.role !== "developer");
+    let start = Math.max(0, rest.length - keepMessages);
+    while (start > 0 && rest[start]?.role !== "user") start++;
+    let kept = rest.slice(start);
+    while (kept.length && kept[0]?.role !== "user") kept.shift();
+    if (!kept.length) return null;
+    parsed.input = [
+      ...system,
+      {
+        role: "user",
+        content: "[opencode-cc] The earlier transcript was compacted after the upstream free-tier conversation gate rejected it. Continue the task from the recent turns below; re-run any tool whose output is missing.",
+      },
+      ...kept,
+    ];
+    if (JSON.stringify(parsed).length > maxChars) {
+      pruneResponsesToolOutputs(parsed.input, 0, { keepResults: 8, keepChars: maxChars });
+    }
+    return JSON.stringify(parsed);
+  }
   if (!Array.isArray(parsed.messages)) return null;
   const system = parsed.messages.filter(m => m?.role === "system");
   const rest = parsed.messages.filter(m => m?.role !== "system");
-  let start = Math.max(0, rest.length - GATE_KEEP_MESSAGES);
+  let start = Math.max(0, rest.length - keepMessages);
   while (start > 0 && rest[start]?.role !== "user") start++;
   let kept = rest.slice(start);
   while (kept.length && kept[0]?.role !== "user") kept.shift();
@@ -2188,7 +2299,7 @@ function rebuildConversation(rawBody) {
   // A tool-output-heavy prompt can still exceed the gate after the prefix is
   // dropped. Compact to a bounded budget, newest turns first, without removing
   // messages (removal would orphan tool_call_id pairs).
-  const prunedChars = compactMessages(parsed.messages, GATE_REBUILD_MAX_CHARS, GATE_COMPACT_MARKER);
+  const prunedChars = compactMessages(parsed.messages, maxChars, GATE_COMPACT_MARKER);
   if (prunedChars > 0) {
     log({ event: "free_limit_conversation_compacted", chars: prunedChars, messages: parsed.messages.length });
   }
@@ -2231,7 +2342,7 @@ async function upstream(body, inbound, meta, lease) {
   } catch { /* malformed bodies never reach here */ }
   const totalDeadline = Number(meta.started || Date.now()) + HEADER_TIMEOUT + TRANSPORT_RETRY_BUDGET_MS;
   for (let attempt = 1; ; attempt++) {
-    await paceStart();
+    await paceStart(credentialFingerprint(false, credentialOverride));
     const remaining = totalDeadline - Date.now();
     if (remaining <= 0 && !postResetGrace) {
       // A request that already has a 429 must not turn its expired budget into
@@ -2252,7 +2363,7 @@ async function upstream(body, inbound, meta, lease) {
       gatePreempted = true;
       const rec = conversationGateCache.get(gateConvKey);
       if (rec && Date.now() < rec.until) {
-        const rebuilt = rebuildConversation(body);
+        const rebuilt = rebuildConversation(body, meta.contextTokens);
         if (rebuilt) {
           body = rebuilt;
           sessionId = newSessionId();
@@ -2401,7 +2512,7 @@ async function upstream(body, inbound, meta, lease) {
         }
       }
       if (!gateRebuildDone) {
-        const rebuilt = rebuildConversation(body);
+        const rebuilt = rebuildConversation(body, meta.contextTokens);
         if (rebuilt) {
           gateRebuildDone = true;
           gateRecovery = "conversation";
@@ -2605,7 +2716,8 @@ const server = Bun.serve({
       let normalized;
       try {
         const raw = await request.text();
-        normalized = isResponsesLane ? normalizeResponses(raw) : normalize(raw);
+        const ctxTokens = Number(request.headers.get("x-oc-model-context") || 0) || 0;
+        normalized = isResponsesLane ? normalizeResponses(raw, ctxTokens) : normalize(raw, ctxTokens);
       } catch (error) {
         return json({ error: { type: "invalid_request_error", message: String(error?.message || error) } }, 400);
       }
@@ -2632,6 +2744,7 @@ const server = Bun.serve({
       const meta = {
         model, started, bytes: body.length,
         wantsStream: normalized.wantsStream, shape: normalized.shape,
+        contextTokens: Number(request.headers.get("x-oc-model-context") || 0) || 0,
       };
       const lease = leaseFor(request, inboundCredential(request));
       const response = isResponsesLane

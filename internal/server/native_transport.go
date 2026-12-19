@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -192,6 +193,12 @@ func (t *nativeTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	local.Host = u.Host
 	local.Header = r.Header.Clone()
 	local.Header.Set("x-bridge-token", token)
+	// Catalogue context window travels with the request so sidecar
+	// shaping budgets (tool-result pruning, gate rebuild) scale with the
+	// model instead of one fixed size for every model.
+	if spec, ok := proxy.LookupModel(envelope.Model); ok && spec.Context > 0 {
+		local.Header.Set("x-oc-model-context", strconv.Itoa(spec.Context))
+	}
 	// The sidecar resolves the live OpenCode credential itself when no
 	// credential header is present (standalone use). When this request came
 	// through the pool, pass the key the handler selected so key failover
