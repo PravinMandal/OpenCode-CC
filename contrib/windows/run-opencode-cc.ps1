@@ -21,7 +21,10 @@ if (Test-Path $envFile) {
 
 $binary = Join-Path $root "opencode-cc.exe"
 if (-not (Test-Path $binary)) {
-  throw "opencode-cc.exe not found at $binary; build it and copy it there first"
+  $binary = Join-Path $env:USERPROFILE ".local\bin\opencode-cc.exe"
+}
+if (-not (Test-Path $binary)) {
+  throw "opencode-cc.exe not found; expected it in the relay data dir or %USERPROFILE%\.local\bin (run setup-windows.ps1)"
 }
 
 & $binary -data $root

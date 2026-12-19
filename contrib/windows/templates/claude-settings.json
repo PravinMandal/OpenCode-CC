@@ -1,0 +1,34 @@
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "http://127.0.0.1:8787",
+    "ANTHROPIC_AUTH_TOKEN": "RELAY_KEY_PLACEHOLDER",
+    "ANTHROPIC_MODEL": "oc/deepseek-v4.1-flash-free",
+    "ANTHROPIC_CUSTOM_MODEL_OPTION": "local/lfm3-omni-2b",
+    "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "0"
+  },
+  "permissions": {
+    "allow": [
+      "WebSearch"
+    ]
+  },
+  "model": "oc/deepseek-v4.1-flash-free",
+  "modelPicker": {
+    "options": [
+      {
+        "id": "oc/deepseek-v4.1-flash-free",
+        "label": "DeepSeek V4.1 Flash 1214 Free",
+        "description": "Free on OpenCode Zen, via the local relay"
+      },
+      {
+        "id": "oc/muse-ember-1.1-free",
+        "label": "Muse Ember 1.1 Free",
+        "description": "1M context, via the local relay"
+      },
+      {
+        "id": "local/lfm3-omni-2b",
+        "label": "LFM3 Omni 2B (local)",
+        "description": "Runs on this machine through your local router"
+      }
+    ]
+  }
+}

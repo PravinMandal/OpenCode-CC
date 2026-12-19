@@ -1,0 +1,131 @@
+[
+  {
+    "slug": "oc/deepseek-v4.1-flash-free",
+    "name": "DeepSeek V4.1 Flash 1214 Free",
+    "description": "200k context, 32k output tokens",
+    "capabilities": {
+      "optionDescriptors": [
+        {
+          "id": "effort",
+          "label": "Reasoning",
+          "type": "select",
+          "options": [
+            {
+              "id": "low",
+              "label": "Low"
+            },
+            {
+              "id": "high",
+              "label": "High"
+            },
+            {
+              "id": "max",
+              "label": "Max",
+              "isDefault": true
+            }
+          ],
+          "currentValue": "max"
+        },
+        {
+          "id": "contextWindow",
+          "label": "Context Window",
+          "type": "select",
+          "options": [
+            {
+              "id": "200k",
+              "label": "200k",
+              "isDefault": true
+            }
+          ],
+          "currentValue": "200k"
+        }
+      ]
+    }
+  },
+  {
+    "slug": "oc/muse-ember-1.1-free",
+    "name": "Muse Ember 1.1 Free",
+    "description": "1M context, 270k output tokens",
+    "capabilities": {
+      "optionDescriptors": [
+        {
+          "id": "effort",
+          "label": "Reasoning",
+          "type": "select",
+          "options": [
+            {
+              "id": "low",
+              "label": "Low"
+            },
+            {
+              "id": "medium",
+              "label": "Medium"
+            },
+            {
+              "id": "high",
+              "label": "High"
+            },
+            {
+              "id": "xhigh",
+              "label": "XHigh"
+            },
+            {
+              "id": "max",
+              "label": "Max",
+              "isDefault": true
+            }
+          ],
+          "currentValue": "max"
+        },
+        {
+          "id": "contextWindow",
+          "label": "Context Window",
+          "type": "select",
+          "options": [
+            {
+              "id": "1m",
+              "label": "1M",
+              "isDefault": true
+            }
+          ],
+          "currentValue": "1m"
+        }
+      ]
+    }
+  },
+  {
+    "slug": "local/lfm3-omni-2b",
+    "name": "LFM3 Omni 2B (local)",
+    "description": "Local CPU \u00b7 32k context \u00b7 4k output \u00b7 text/image/audio input",
+    "capabilities": {
+      "optionDescriptors": [
+        {
+          "id": "effort",
+          "label": "Reasoning",
+          "type": "select",
+          "options": [
+            {
+              "id": "low",
+              "label": "Low",
+              "isDefault": true
+            }
+          ],
+          "currentValue": "low"
+        },
+        {
+          "id": "contextWindow",
+          "label": "Context Window",
+          "type": "select",
+          "options": [
+            {
+              "id": "32k",
+              "label": "32k",
+              "isDefault": true
+            }
+          ],
+          "currentValue": "32k"
+        }
+      ]
+    }
+  }
+]
